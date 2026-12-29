@@ -185,6 +185,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/delegations", s.asConsoleAdmin(s.listDelegations))
 	mux.HandleFunc("POST /v1/delegations", s.asConsoleAdmin(s.addDelegation))
 	mux.HandleFunc("DELETE /v1/delegations/{id}", s.asConsoleAdmin(s.revokeDelegation))
+	mux.HandleFunc("POST /v1/decisions/simulate", s.asConsoleAdmin(s.simulateDecision))
 
 	mux.HandleFunc("POST /v1/evidence", s.as(KindProducer, s.postEvidence))
 	mux.HandleFunc("POST /v1/associations", s.as(KindProducer, s.postAssociation))

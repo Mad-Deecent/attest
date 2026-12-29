@@ -19,8 +19,10 @@ const app = /** @type {HTMLElement} */ (document.getElementById('app'));
 
 try {
   const theme = localStorage.getItem('attest.theme');
-  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
-} catch { /* private mode */ }
+  document.documentElement.dataset.theme = (theme === 'light' || theme === 'dark') ? theme : 'dark';
+} catch {
+  document.documentElement.dataset.theme = 'dark';
+}
 
 async function boot() {
   let info;

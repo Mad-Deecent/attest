@@ -1,34 +1,32 @@
-/* The front door and enrollment. Same tokens as the console
-   (docs/design/console): near-monochrome, hairline rules, one accent that
-   means "now". The brand side and the recorder are always dark. */
+/* The front door and enrollment. v3 precision-instrument tokens shared with
+   the console: dark-first hairline aesthetic, single live accent. */
 :root {
-  color-scheme: light dark;
-  --bg: #fbfbfa; --sunk: #f3f3f1;
-  --ink: #141415; --ink-2: #505257; --ink-3: #6b6e74;
-  --rule: #e6e6e3; --rule-2: #d3d3cf; --faint: #d0d0cc;
-  --live: #5232e8; --live-soft: rgba(82, 50, 232, .14);
-  --ok: #17763a; --no: #c0352b; --warn: #9a6200;
+  color-scheme: dark light;
+  --bg: #0b0c0e; --sunk: #181b20;
+  --ink: #eef0f3; --ink-2: #9ca3af; --ink-3: #6b7280;
+  --rule: #22252b; --rule-2: #2f333c; --faint: #3b404b;
+  --live: #8f7dff; --live-soft: rgba(143, 125, 255, .16);
+  --ok: #3ecf8e; --no: #f87171; --warn: #eab308;
   --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 
-/* Dark: under the reader's preference everywhere, and always on .dark. */
-@media (prefers-color-scheme: dark) {
+@media (prefers-color-scheme: light) {
   :root {
-    --bg: #0c0c0d; --sunk: #121214;
-    --ink: #ededee; --ink-2: #a8aab0; --ink-3: #8a8d94;
-    --rule: #232326; --rule-2: #313136; --faint: #3a3a40;
-    --live: #a08fff; --live-soft: rgba(160, 143, 255, .18);
-    --ok: #4fc27c; --no: #ff7d70; --warn: #e3aa45;
+    --bg: #fafaf9; --sunk: #f2f2ef;
+    --ink: #111317; --ink-2: #4b5058; --ink-3: #6b7280;
+    --rule: #e5e6e2; --rule-2: #d2d4ce; --faint: #c6c8c1;
+    --live: #4f35e8; --live-soft: rgba(79, 53, 232, .12);
+    --ok: #15803d; --no: #c8332b; --warn: #a16207;
   }
 }
 .dark {
   color-scheme: dark;
-  --bg: #0c0c0d; --sunk: #121214;
-  --ink: #ededee; --ink-2: #a8aab0; --ink-3: #8a8d94;
-  --rule: #232326; --rule-2: #313136; --faint: #3a3a40;
-  --live: #a08fff; --live-soft: rgba(160, 143, 255, .18);
-  --ok: #4fc27c; --no: #ff7d70; --warn: #e3aa45;
+  --bg: #0b0c0e; --sunk: #181b20;
+  --ink: #eef0f3; --ink-2: #9ca3af; --ink-3: #6b7280;
+  --rule: #22252b; --rule-2: #2f333c; --faint: #3b404b;
+  --live: #8f7dff; --live-soft: rgba(143, 125, 255, .16);
+  --ok: #3ecf8e; --no: #f87171; --warn: #eab308;
   background: var(--bg);
   color: var(--ink);
 }
