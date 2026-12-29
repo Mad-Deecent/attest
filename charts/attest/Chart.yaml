@@ -1,0 +1,6 @@
+apiVersion: v2
+name: attest
+description: Continuous presence and assurance gateway
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
