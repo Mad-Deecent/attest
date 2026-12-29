@@ -16,6 +16,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
+	"github.com/mad-deecent/attest/internal/integration"
 	"github.com/mad-deecent/attest/internal/perception"
 )
 
@@ -90,6 +91,7 @@ type Server struct {
 	fusion      *perception.Fusion
 	delegations *decision.Delegations
 	ledger      *decision.Ledger
+	shadowLog   *integration.ShadowLog
 	rbac        *decision.RBAC
 	enroll      *enrollment
 	setup       *setup
@@ -140,6 +142,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		fusion:      perception.NewFusion(cfg.Fusion, registry),
 		delegations: decision.NewDelegations(),
 		ledger:      decision.NewLedger(500),
+		shadowLog:   integration.NewShadowLog(200),
 		rbac:        decision.NewRBAC(seedRoles),
 		enroll:      newEnrollment(cfg.Enroll),
 		setup:       &setup{},
@@ -177,6 +180,7 @@ func (s *Server) Handler() http.Handler {
 	s.setupRoutes(mux)
 	s.settingsRoutes(mux)
 	s.consoleRoutes(mux)
+	s.integrationRoutes(mux)
 
 	// Admin endpoints take a bearer token or a console session, never the
 	// setup session.

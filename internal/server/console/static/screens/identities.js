@@ -14,6 +14,7 @@ import { href } from '../lib/router.js';
 const st = {
   /** @type {Person[]|null} */ people: null,
   /** @type {Delegation[]} */ delegations: [],
+  /** @type {any[]} */ integrations: [],
   /** @type {Record<string,string>} */ labels: {},
   publicUrl: '',
   error: '',
@@ -53,6 +54,7 @@ async function load() {
     st.delegations = delegations || [];
     st.labels = policy?.labels || {};
     st.publicUrl = pub?.publicUrl || '';
+    try { st.integrations = await get('/v1/integrations') || []; } catch { st.integrations = []; }
   } catch (e) {
     st.error = plain(e);
   }
@@ -108,7 +110,15 @@ function personDetail(x) {
       <dt>Account</dt><dd>${x.provider ? html`At ${host(x.provider.issuer)}` : 'Not linked to an account'}</dd>
       <dt>Since</dt><dd>${day(x.createdAt)}</dd>
     </dl>
-    <div class="sec first"><h3>What they’ve allowed</h3>
+    <div class="sec first"><h3>External source aliases (glue)</h3>
+      ${(() => {
+        const aliases = st.integrations.flatMap((ig) => (ig.aliases || []).filter((/** @type {any} */ a) => a.identityId === x.id).map((/** @type {any} */ a) => ({ source: ig.name, sourceId: ig.id, label: a.sourceLabel })));
+        return aliases.length
+          ? html`<ul class="lines">${aliases.map((a) => html`<li><span><code class="strong">${a.label}</code> <span class="dim small">from ${a.source}</span></span><span class="rt"><a class="x" href="${href('sensors', a.sourceId)}">Manage</a></span></li>`)}</ul>`
+          : html`<p class="note">No camera face labels aligned yet. Map one in <a class="x" href="${href('sensors')}">Sensors &amp; Integrations</a>.</p>`;
+      })()}
+    </div>
+    <div class="sec"><h3>What they’ve allowed</h3>
       ${ds.length ? html`<ul class="lines">${ds.map((d) => html`<li class="block"><b class="strong">${d.agent}</b> may ${what(d)}${d.grantedBy !== x.id ? html`<span class="dim small">. Set by an administrator${limits(d) ? `: ${limits(d)}` : ''}.</span>` : limits(d) ? html`<span class="dim small"> (${limits(d)})</span>` : ''}</li>`)}</ul>`
         : html`<p class="note">Nothing yet. They choose at /enroll, after they sign in.</p>`}
     </div>

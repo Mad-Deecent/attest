@@ -12,9 +12,10 @@ import { policy } from './screens/policy.js';
 import { identities } from './screens/identities.js';
 import { presence } from './screens/presence.js';
 import { decisions } from './screens/decisions.js';
+import { sensors } from './screens/sensors.js';
 
 /** @type {Record<string, import('./lib/shell.js').Screen>} */
-const SCREENS = { presence, decisions, policy, identities, connections };
+const SCREENS = { presence, decisions, policy, identities, sensors, connections };
 const HOME = 'presence';
 
 const app = /** @type {HTMLElement} */ (document.getElementById('app'));
