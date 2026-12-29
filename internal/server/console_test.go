@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -460,4 +461,72 @@ func TestIdentitiesListCarriesRoles(t *testing.T) {
 	if len(list) != 1 || len(list[0].Roles) != 1 || list[0].Roles[0] != "resident" {
 		t.Fatalf("identities: %+v", list)
 	}
+}
+
+func TestStaticESModuleImportsResolve(t *testing.T) {
+	declRe := regexp.MustCompile(`(?m)^export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)`)
+	blockRe := regexp.MustCompile(`export\s*\{([^}]+)\}`)
+	importRe := regexp.MustCompile(`import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]`)
+
+	checkFS := func(label string, fsys fs.FS) {
+		t.Helper()
+		exports := map[string]map[string]bool{}
+		sources := map[string]string{}
+		if err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".js") {
+				return err
+			}
+			raw, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			src := string(raw)
+			sources[p] = src
+			ex := map[string]bool{}
+			for _, m := range declRe.FindAllStringSubmatch(src, -1) {
+				ex[m[1]] = true
+			}
+			for _, m := range blockRe.FindAllStringSubmatch(src, -1) {
+				for _, part := range strings.Split(m[1], ",") {
+					part = strings.TrimSpace(part)
+					if part == "" {
+						continue
+					}
+					if _, alias, ok := strings.Cut(part, " as "); ok {
+						part = strings.TrimSpace(alias)
+					}
+					ex[part] = true
+				}
+			}
+			exports[p] = ex
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: walk: %v", label, err)
+		}
+		for p, src := range sources {
+			for _, m := range importRe.FindAllStringSubmatch(src, -1) {
+				target := path.Clean(path.Join(path.Dir(p), m[2]))
+				ex, ok := exports[target]
+				if !ok {
+					t.Errorf("%s/%s imports missing module %q (resolved %q)", label, p, m[2], target)
+					continue
+				}
+				for _, part := range strings.Split(m[1], ",") {
+					name := strings.TrimSpace(part)
+					if name == "" {
+						continue
+					}
+					if orig, _, ok := strings.Cut(name, " as "); ok {
+						name = strings.TrimSpace(orig)
+					}
+					if !ex[name] {
+						t.Errorf("%s/%s imports missing export %q from %s", label, p, name, target)
+					}
+				}
+			}
+		}
+	}
+
+	checkFS("console/static", consoleStatic)
+	checkFS("enroll/static", enrollStatic)
 }

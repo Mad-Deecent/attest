@@ -54,6 +54,7 @@ export async function api(method, path, body) {
 export const get = (/** @type {string} */ p) => api('GET', p);
 export const put = (/** @type {string} */ p, /** @type {unknown} */ b) => api('PUT', p, b);
 export const post = (/** @type {string} */ p, /** @type {unknown} */ b) => api('POST', p, b);
+export const del = (/** @type {string} */ p) => api('DELETE', p);
 
 /**
  * A sentence for a failed request, for people rather than developers.
