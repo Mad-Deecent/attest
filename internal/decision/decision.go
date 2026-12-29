@@ -68,6 +68,13 @@ func (p Policy) Validate() error {
 			}
 		}
 	}
+	for perm, rule := range p.Rules {
+		if rule.FGA != nil && rule.FGA.Enabled {
+			if strings.TrimSpace(rule.FGA.Endpoint) == "" || strings.TrimSpace(rule.FGA.Store) == "" {
+				return fmt.Errorf("permission %q enables FGA without endpoint and store", perm)
+			}
+		}
+	}
 	return nil
 }
 
@@ -429,17 +436,18 @@ func (e *Evaluator) Decide(req Request, now time.Time) Decision {
 	}
 	d.Reasons = append(d.Reasons, "authorization: identity holds the permission")
 
-	if rule, hasRule := e.Policy.Rules[req.Permission]; hasRule {
+	rule, hasRule := e.Policy.Rules[req.Permission]
+	if hasRule {
 		if okAnchor, reason := checkAnchor(rule, belief.Modalities); !okAnchor {
 			return deny("%s", reason)
 		} else if reason != "" {
 			d.Reasons = append(d.Reasons, reason)
 		}
-		if okOrigin, reason := checkOriginScope(rule, belief.Subject.Zone, req, e.Authz.Roles(identityID)); !okOrigin {
-			return deny("%s", reason)
-		} else if reason != "" {
-			d.Reasons = append(d.Reasons, reason)
-		}
+	}
+	if okOrigin, reason := checkOriginScope(rule, belief.Subject.Zone, req, e.Authz.Roles(identityID)); !okOrigin {
+		return deny("%s", reason)
+	} else if reason != "" {
+		d.Reasons = append(d.Reasons, reason)
 	}
 
 	res := e.Bands.Holds(band, *belief, e.presence(belief, now), now)

@@ -3,7 +3,41 @@ package integration
 import (
 	"sort"
 	"sync"
+	"time"
 )
+
+// ReplayCache deduplicates verified webhook deliveries within the allowed
+// signature skew window so captured requests cannot be replayed with fresh
+// observation/expiry timestamps.
+type ReplayCache struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	seen map[string]time.Time
+}
+
+func NewReplayCache(ttl time.Duration) *ReplayCache {
+	if ttl <= 0 {
+		ttl = maxSignatureSkew
+	}
+	return &ReplayCache{ttl: ttl, seen: map[string]time.Time{}}
+}
+
+// Record returns true if key was already seen within TTL (duplicate delivery),
+// or records key and returns false.
+func (r *ReplayCache) Record(key string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, exp := range r.seen {
+		if !now.Before(exp) {
+			delete(r.seen, k)
+		}
+	}
+	if exp, ok := r.seen[key]; ok && now.Before(exp) {
+		return true
+	}
+	r.seen[key] = now.Add(r.ttl)
+	return false
+}
 
 // ShadowLog is a bounded in-memory ring buffer of events received by
 // integrations in ModeShadow so operators can audit alignment and calibration

@@ -510,7 +510,7 @@ function ruleEditorView(permName) {
                 </select></label>
                 <label class="field">Store ID<input class="mono-in" id="fga-store" value="${fga.store || ''}"></label>
               </div>
-              <label class="field">FGA API Endpoint (optional)<input class="mono-in" id="fga-endpoint" value="${fga.endpoint || ''}" placeholder="http://openfga:8080"></label>
+              <label class="field">FGA API Endpoint<input class="mono-in" id="fga-endpoint" value="${fga.endpoint || ''}" placeholder="http://openfga:8080" required></label>
               <div class="fields-2">
                 <label class="field">Object type<input class="mono-in" id="fga-type" value="${fga.objectType || ''}"></label>
                 <label class="field">Relation<input class="mono-in" id="fga-rel" value="${fga.relation || ''}"></label>

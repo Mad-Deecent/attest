@@ -66,7 +66,9 @@ persistence:
   keepPvc: true
 
 attest:
-  listen: ":8420"
+  port: 8420
+  # Defaults to ":<attest.port>" when empty.
+  listen: ""
   dataFile: /var/lib/attest/attest.json
   resetSetup: false
   extraArgs: []

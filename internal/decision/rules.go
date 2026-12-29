@@ -1,6 +1,7 @@
 package decision
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -50,16 +51,20 @@ type FGARule struct {
 	Pushdown    bool   `json:"pushdown,omitempty"`
 }
 
-// targetZoneOf resolves the target zone from an explicit TargetZone or a
-// "<zone>/<device>" resource identifier.
-func targetZoneOf(req Request) string {
-	if req.TargetZone != "" {
-		return req.TargetZone
-	}
+// resolveTargetZone extracts the target zone from req.TargetZone and/or a
+// "<zone>/<device>" resource identifier, rejecting conflicting values.
+func resolveTargetZone(req Request) (string, error) {
+	resZone := ""
 	if zone, _, ok := strings.Cut(req.Resource, "/"); ok && zone != "" {
-		return zone
+		resZone = zone
 	}
-	return ""
+	if req.TargetZone != "" && resZone != "" && req.TargetZone != resZone {
+		return "", fmt.Errorf("cross-zone denied: targetZone %q conflicts with resource zone %q", req.TargetZone, resZone)
+	}
+	if resZone != "" {
+		return resZone, nil
+	}
+	return req.TargetZone, nil
 }
 
 // checkAnchor enforces a spatial-anchor modality when configured on the rule.
@@ -76,7 +81,10 @@ func checkAnchor(rule PermissionRule, modalities []string) (bool, string) {
 // checkOriginScope enforces same-zone-only deny-by-default unless an explicit
 // cross-zone rule or device override admits the caller's origin zone and role.
 func checkOriginScope(rule PermissionRule, originZone string, req Request, roles []string) (bool, string) {
-	targetZone := targetZoneOf(req)
+	targetZone, err := resolveTargetZone(req)
+	if err != nil {
+		return false, err.Error()
+	}
 	if targetZone == "" {
 		return true, ""
 	}

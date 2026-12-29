@@ -51,10 +51,11 @@ func (c *OpenFGAClient) Check(identityID, permission, resource string, rule FGAR
 		"relation": rule.Relation,
 		"object":   obj,
 	}
+	body := map[string]any{"tuple_key": tuple}
 	if rule.Pushdown && len(ctx) > 0 {
-		tuple["context"] = ctx
+		body["context"] = ctx
 	}
-	payload, err := json.Marshal(map[string]any{"tuple_key": tuple})
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return false, err
 	}
@@ -106,15 +107,11 @@ func (c *CompositeAuthorizer) CheckWithContext(identityID, permission, resource 
 	if !hasRule || rule.FGA == nil || !rule.FGA.Enabled {
 		return true, nil
 	}
-	// If no remote endpoint is configured yet, keep RBAC result so UI rules
-	// can be authored before attaching a live OpenFGA instance.
-	if rule.FGA.Endpoint == "" && (c.Client == nil || c.Client.Endpoint == "") {
-		return true, nil
-	}
 	client := c.Client
 	if client == nil {
 		client = &OpenFGAClient{}
 	}
+	// Enabled FGA rules always fail closed if endpoint or store is missing.
 	return client.Check(identityID, permission, resource, *rule.FGA, ctx)
 }
 

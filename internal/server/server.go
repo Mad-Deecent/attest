@@ -90,8 +90,9 @@ type Server struct {
 	registry    *identity.Registry
 	fusion      *perception.Fusion
 	delegations *decision.Delegations
-	ledger      *decision.Ledger
-	shadowLog   *integration.ShadowLog
+	ledger         *decision.Ledger
+	shadowLog      *integration.ShadowLog
+	webhookReplays *integration.ReplayCache
 	rbac        *decision.RBAC
 	enroll      *enrollment
 	setup       *setup
@@ -141,8 +142,9 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		registry:    registry,
 		fusion:      perception.NewFusion(cfg.Fusion, registry),
 		delegations: decision.NewDelegations(),
-		ledger:      decision.NewLedger(500),
-		shadowLog:   integration.NewShadowLog(200),
+		ledger:         decision.NewLedger(500),
+		shadowLog:      integration.NewShadowLog(200),
+		webhookReplays: integration.NewReplayCache(300 * time.Second),
 		rbac:        decision.NewRBAC(seedRoles),
 		enroll:      newEnrollment(cfg.Enroll),
 		setup:       &setup{},

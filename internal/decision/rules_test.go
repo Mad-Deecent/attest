@@ -53,4 +53,15 @@ func TestCrossZoneDishwasherScenario(t *testing.T) {
 	if ok, _ := checkOriginScope(selected, "hallway", req, []string{"parent"}); ok {
 		t.Fatal("expected unlisted origin zone denied")
 	}
+
+	// Zero-value rule (permission without an explicit rule) still enforces same-zone default.
+	if ok, reason := checkOriginScope(PermissionRule{}, "living-room", req, []string{"parent"}); ok || !strings.Contains(reason, "same-zone") {
+		t.Fatalf("expected zero-value rule to deny cross-zone by default, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Conflicting caller-supplied TargetZone vs Resource zone is denied.
+	spoofed := Request{Permission: "dishwasher.start", Resource: "kitchen/dishwasher", TargetZone: "living-room"}
+	if ok, reason := checkOriginScope(PermissionRule{}, "living-room", spoofed, []string{"parent"}); ok || !strings.Contains(reason, "conflicts") {
+		t.Fatalf("expected conflicting targetZone denied, got ok=%v reason=%q", ok, reason)
+	}
 }

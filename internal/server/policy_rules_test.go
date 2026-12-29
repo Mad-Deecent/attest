@@ -28,10 +28,11 @@ func TestSpatialAnchorCrossZoneAndFGAEndToEnd(t *testing.T) {
 		Permissions: map[string]string{
 			"dishwasher.start": "presumed",
 			"vault.unlock":     "presumed",
+			"lights.toggle":    "presumed",
 		},
 		Agents: map[string][]string{"concierge": {"*"}},
 		Roles: map[string][]string{
-			"parent": {"dishwasher.start", "vault.unlock"},
+			"parent": {"dishwasher.start", "vault.unlock", "lights.toggle"},
 			"kid":    {"dishwasher.start"},
 		},
 		Rules: map[string]decision.PermissionRule{
@@ -120,4 +121,27 @@ func TestSpatialAnchorCrossZoneAndFGAEndToEnd(t *testing.T) {
 	if dec.Granted {
 		t.Fatalf("expected OpenFGA deny, got %+v", dec)
 	}
+
+	// 5. Permission with NO explicit rule still denies cross-zone device requests.
+	hn.call("agent", "POST", "/v1/decisions", map[string]string{
+		"subject": "ana-voice", "permission": "lights.toggle", "resource": "kitchen/lamp",
+	}, http.StatusOK, &dec)
+	if dec.Granted {
+		t.Fatalf("expected ruleless cross-zone request denied by default, got %+v", dec)
+	}
+
+	// 6. Conflicting caller-supplied targetZone vs resource zone is denied.
+	hn.call("agent", "POST", "/v1/decisions", map[string]string{
+		"subject": "ana-voice", "permission": "lights.toggle", "resource": "kitchen/lamp", "targetZone": "living-room",
+	}, http.StatusOK, &dec)
+	if dec.Granted {
+		t.Fatalf("expected conflicting targetZone denied, got %+v", dec)
+	}
+
+	// 7. Incomplete enabled FGA rule is rejected at policy save time.
+	badPol := pol
+	badPol.Rules = map[string]decision.PermissionRule{
+		"vault.unlock": {FGA: &decision.FGARule{Enabled: true, Engine: "openfga"}},
+	}
+	hn.call("admin", "PUT", "/v1/settings/policy", badPol, http.StatusBadRequest, nil)
 }

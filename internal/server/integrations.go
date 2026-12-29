@@ -221,8 +221,14 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now()
-	if err := integration.VerifyHMAC(ig.WebhookSecret, body, r.Header.Get("X-Attest-Signature"), r.Header.Get("X-Attest-Timestamp"), now); err != nil {
+	sigHeader := r.Header.Get("X-Attest-Signature")
+	tsHeader := r.Header.Get("X-Attest-Timestamp")
+	if err := integration.VerifyHMAC(ig.WebhookSecret, body, sigHeader, tsHeader, now); err != nil {
 		fail(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if s.webhookReplays.Record(ig.ID+":"+sigHeader, now) {
+		fail(w, http.StatusConflict, "duplicate webhook delivery")
 		return
 	}
 

@@ -39,7 +39,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "-listen"
-            - {{ .Values.attest.listen | quote }}
+            - {{ default (printf ":%v" .Values.attest.port) .Values.attest.listen | quote }}
             - "-data"
             - {{ .Values.attest.dataFile | quote }}
             {{- if .Values.attest.resetSetup }}
@@ -54,7 +54,7 @@ spec:
           {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.service.port }}
+              containerPort: {{ .Values.attest.port }}
               protocol: TCP
           startupProbe:
             httpGet:

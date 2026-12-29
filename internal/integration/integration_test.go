@@ -47,6 +47,19 @@ func TestVerifyHMACAndReplaySkew(t *testing.T) {
 	if err := VerifyHMAC("shh", body, sign("shh", oldTS, body), oldTS, now); err == nil {
 		t.Fatal("expected skew error for stale timestamp")
 	}
+	if err := VerifyHMAC("shh", body, sign("shh", "", body), "", now); err == nil {
+		t.Fatal("expected missing timestamp to be rejected")
+	}
+	cache := NewReplayCache(5 * time.Minute)
+	if dup := cache.Record("ig1:"+sig, now); dup {
+		t.Fatal("first delivery should not be marked duplicate")
+	}
+	if dup := cache.Record("ig1:"+sig, now.Add(30*time.Second)); !dup {
+		t.Fatal("replayed delivery within TTL must be rejected as duplicate")
+	}
+	if dup := cache.Record("ig1:"+sig, now.Add(6*time.Minute)); dup {
+		t.Fatal("delivery after TTL should be accepted again")
+	}
 }
 
 func TestProtectAndFrigateAdapters(t *testing.T) {

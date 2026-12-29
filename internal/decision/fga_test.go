@@ -51,9 +51,12 @@ func TestOpenFGAClientContextPushdownAndFailClosed(t *testing.T) {
 	if tk["object"] != "vault:vault-door" || tk["relation"] != "operator" || tk["user"] != "user:maya" {
 		t.Fatalf("unexpected tuple_key: %+v", tk)
 	}
-	ctx := tk["context"].(map[string]any)
-	if ctx["assurance_band"] != "corroborated" || ctx["zone"] != "vault-door" {
-		t.Fatalf("missing context pushdown: %+v", ctx)
+	if _, nested := tk["context"]; nested {
+		t.Fatalf("context must be top-level per OpenFGA CheckRequest schema, not inside tuple_key: %+v", tk)
+	}
+	ctx, okCtx := seen["context"].(map[string]any)
+	if !okCtx || ctx["assurance_band"] != "corroborated" || ctx["zone"] != "vault-door" {
+		t.Fatalf("missing top-level context pushdown: %+v", seen)
 	}
 
 	allow = false
@@ -67,5 +70,17 @@ func TestOpenFGAClientContextPushdownAndFailClosed(t *testing.T) {
 	ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
 	if err == nil || ok {
 		t.Fatalf("expected error + deny on 500, got ok=%v err=%v", ok, err)
+	}
+
+	// Enabled FGA rule without endpoint/store fails closed instead of falling back to RBAC.
+	incomplete := &CompositeAuthorizer{
+		Base: base,
+		Rules: map[string]PermissionRule{
+			"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "openfga"}},
+		},
+	}
+	ok, err = incomplete.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
+	if err == nil || ok {
+		t.Fatalf("expected incomplete enabled FGA to fail closed, got ok=%v err=%v", ok, err)
 	}
 }

@@ -19,19 +19,21 @@ const defaultWebhookTTL = 2 * time.Minute
 const maxSignatureSkew = 300 * time.Second
 
 // VerifyHMAC checks a webhook's X-Attest-Signature ("sha256=<hex>") and
-// optional X-Attest-Timestamp (unix seconds) with constant-time comparison.
+// required X-Attest-Timestamp (unix seconds) with constant-time comparison.
 func VerifyHMAC(secret string, body []byte, sigHeader, tsHeader string, now time.Time) error {
 	if secret == "" {
 		return errors.New("webhook secret is not configured")
 	}
-	if tsHeader != "" {
-		ts, err := strconv.ParseInt(strings.TrimSpace(tsHeader), 10, 64)
-		if err != nil {
-			return errors.New("invalid X-Attest-Timestamp")
-		}
-		if skew := math.Abs(now.Sub(time.Unix(ts, 0)).Seconds()); skew > maxSignatureSkew.Seconds() {
-			return errors.New("webhook timestamp outside allowed skew")
-		}
+	tsStr := strings.TrimSpace(tsHeader)
+	if tsStr == "" {
+		return errors.New("missing X-Attest-Timestamp")
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return errors.New("invalid X-Attest-Timestamp")
+	}
+	if skew := math.Abs(now.Sub(time.Unix(ts, 0)).Seconds()); skew > maxSignatureSkew.Seconds() {
+		return errors.New("webhook timestamp outside allowed skew")
 	}
 	sigHex, ok := strings.CutPrefix(strings.TrimSpace(sigHeader), "sha256=")
 	if !ok {
@@ -42,10 +44,8 @@ func VerifyHMAC(secret string, body []byte, sigHeader, tsHeader string, now time
 		return errors.New("invalid hex in X-Attest-Signature")
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	if tsHeader != "" {
-		mac.Write([]byte(strings.TrimSpace(tsHeader)))
-		mac.Write([]byte("."))
-	}
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte("."))
 	mac.Write(body)
 	want := mac.Sum(nil)
 	if !hmac.Equal(got, want) {

@@ -100,9 +100,21 @@ func TestIntegrationsLifecycleShadowPromoteAndIngest(t *testing.T) {
 		t.Fatalf("expected corroborated living-room coverage, got %+v", cov)
 	}
 
+	// Replaying the exact shadow webhook signature must be rejected.
+	dupReq := httptest.NewRequest("POST", "/v1/ingest/webhooks/unifi-protect", bytes.NewReader(body))
+	dupReq.Header.Set("X-Attest-Timestamp", ts)
+	dupReq.Header.Set("X-Attest-Signature", signWebhook("topsecret", ts, body))
+	dupRec := httptest.NewRecorder()
+	hn.h.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for replayed webhook delivery, got %d %s", dupRec.Code, dupRec.Body)
+	}
+
+	// Fresh signed delivery populates live presence.
+	ts2 := strconv.FormatInt(hn.now.Unix()+1, 10)
 	req = httptest.NewRequest("POST", "/v1/ingest/webhooks/unifi-protect", bytes.NewReader(body))
-	req.Header.Set("X-Attest-Timestamp", ts)
-	req.Header.Set("X-Attest-Signature", signWebhook("topsecret", ts, body))
+	req.Header.Set("X-Attest-Timestamp", ts2)
+	req.Header.Set("X-Attest-Signature", signWebhook("topsecret", ts2, body))
 	rec = httptest.NewRecorder()
 	hn.h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted {
@@ -114,9 +126,29 @@ func TestIntegrationsLifecycleShadowPromoteAndIngest(t *testing.T) {
 		t.Fatalf("expected active webhook to populate ana in living-room, got %+v", pres)
 	}
 
+	// Missing timestamp rejected.
+	noTSReq := httptest.NewRequest("POST", "/v1/ingest/webhooks/unifi-protect", bytes.NewReader(body))
+	noTSReq.Header.Set("X-Attest-Signature", signWebhook("topsecret", ts2, body))
+	noTSRec := httptest.NewRecorder()
+	hn.h.ServeHTTP(noTSRec, noTSReq)
+	if noTSRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing timestamp, got %d", noTSRec.Code)
+	}
+
+	// Stale timestamp rejected.
+	staleTS := strconv.FormatInt(hn.now.Unix()-600, 10)
+	staleReq := httptest.NewRequest("POST", "/v1/ingest/webhooks/unifi-protect", bytes.NewReader(body))
+	staleReq.Header.Set("X-Attest-Timestamp", staleTS)
+	staleReq.Header.Set("X-Attest-Signature", signWebhook("topsecret", staleTS, body))
+	staleRec := httptest.NewRecorder()
+	hn.h.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for stale timestamp, got %d", staleRec.Code)
+	}
+
 	// Bad HMAC rejected.
 	badReq := httptest.NewRequest("POST", "/v1/ingest/webhooks/unifi-protect", bytes.NewReader(body))
-	badReq.Header.Set("X-Attest-Timestamp", ts)
+	badReq.Header.Set("X-Attest-Timestamp", ts2)
 	badReq.Header.Set("X-Attest-Signature", "sha256=deadbeef")
 	badRec := httptest.NewRecorder()
 	hn.h.ServeHTTP(badRec, badReq)

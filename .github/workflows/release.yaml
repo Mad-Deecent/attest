@@ -46,21 +46,43 @@ jobs:
           echo "IMAGE_REF=${{ steps.tags.outputs.repo }}@${{ steps.build.outputs.digest }}"
 
   chart:
+    needs: image
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
-      - name: Package and push OCI Helm chart
+      - name: Package and push digest-bound OCI Helm chart
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
           OWNER: ${{ github.repository_owner }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           set -euo pipefail
+          test -n "$IMAGE_DIGEST"
           OWNER_LOWER="${OWNER,,}"
+          SHORT_SHA="${GITHUB_SHA::12}"
+          BASE_VERSION=$(python3 -c 'import yaml; print(yaml.safe_load(open("charts/attest/Chart.yaml"))["version"])')
+          CHART_VERSION="${BASE_VERSION}-sha.${SHORT_SHA}"
+          APP_VERSION="sha-${SHORT_SHA}"
+
+          rm -rf build-chart dist
+          mkdir -p build-chart dist
+          cp -r charts/attest build-chart/attest
+          python3 - "$IMAGE_DIGEST" <<'PY'
+          import sys, yaml
+          digest = sys.argv[1]
+          path = "build-chart/attest/values.yaml"
+          data = yaml.safe_load(open(path))
+          data["image"]["tag"] = digest
+          with open(path, "w") as f:
+              yaml.safe_dump(data, f, sort_keys=False)
+          PY
+
           echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
-          helm lint charts/attest
-          mkdir -p dist
-          helm package charts/attest -d dist
+          helm lint build-chart/attest
+          helm package build-chart/attest --version "$CHART_VERSION" --app-version "$APP_VERSION" -d dist
           CHART_TGZ=$(ls dist/attest-*.tgz)
           helm push "$CHART_TGZ" "oci://ghcr.io/${OWNER_LOWER}/charts"
+          echo "CHART_REF=oci://ghcr.io/${OWNER_LOWER}/charts/attest:${CHART_VERSION}"
+          echo "IMAGE_DIGEST=${IMAGE_DIGEST}"
