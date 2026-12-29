@@ -14,6 +14,7 @@ type simulateRequest struct {
 	Subject    string `json:"subject,omitempty"`
 	Permission string `json:"permission"`
 	Resource   string `json:"resource,omitempty"`
+	TargetZone string `json:"targetZone,omitempty"`
 }
 
 func (s *Server) simulateDecision(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -34,6 +35,7 @@ func (s *Server) simulateDecision(w http.ResponseWriter, r *http.Request, _ Prin
 		Subject:    req.Subject,
 		Permission: req.Permission,
 		Resource:   req.Resource,
+		TargetZone: req.TargetZone,
 	}, s.now())
 	reply(w, http.StatusOK, d)
 }

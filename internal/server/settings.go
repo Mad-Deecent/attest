@@ -78,10 +78,17 @@ func (s *Server) build(st Settings) (*live, error) {
 	if l.oidc != nil && l.oidc.cfg.ClientID != "" && l.public == nil {
 		return nil, errors.New("publicUrl must be an absolute http(s) URL when oidc.clientId is set")
 	}
+	authz := decision.Authorizer(s.rbac)
+	if len(st.Policy.Rules) > 0 {
+		authz = &decision.CompositeAuthorizer{
+			Base:  s.rbac,
+			Rules: st.Policy.Rules,
+		}
+	}
 	l.evaluator = &decision.Evaluator{
 		Policy:      st.Policy,
 		Fusion:      s.fusion,
-		Authz:       s.rbac,
+		Authz:       authz,
 		Delegations: s.delegations,
 		Bands:       assurance.Static{},
 	}

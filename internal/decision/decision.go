@@ -32,6 +32,9 @@ type Policy struct {
 	// "email.send" -> "Send email for you". Optional; unlabeled permissions
 	// get a label derived from their name.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Rules configures spatial modality anchors, cross-zone origin scope,
+	// device overrides, and optional FGA relationship checks per permission.
+	Rules map[string]PermissionRule `json:"rules,omitempty"`
 }
 
 // Band returns a band by name and its rank, weakest first; -1 when undefined.
@@ -314,6 +317,7 @@ type Request struct {
 	Subject    string `json:"subject,omitempty"`
 	Permission string `json:"permission"`
 	Resource   string `json:"resource,omitempty"`
+	TargetZone string `json:"targetZone,omitempty"`
 }
 
 type Decision struct {
@@ -407,7 +411,16 @@ func (e *Evaluator) Decide(req Request, now time.Time) Decision {
 	}
 	d.Reasons = append(d.Reasons, "delegation: live")
 
-	permitted, err := e.Authz.Check(identityID, req.Permission, req.Resource)
+	var permitted bool
+	var err error
+	if cc, ok := e.Authz.(ContextualChecker); ok {
+		permitted, err = cc.CheckWithContext(identityID, req.Permission, req.Resource, map[string]any{
+			"assurance_band": bandName,
+			"zone":           belief.Subject.Zone,
+		})
+	} else {
+		permitted, err = e.Authz.Check(identityID, req.Permission, req.Resource)
+	}
 	if err != nil {
 		return deny("authorization engine unavailable")
 	}
@@ -415,6 +428,19 @@ func (e *Evaluator) Decide(req Request, now time.Time) Decision {
 		return deny("identity does not hold the permission")
 	}
 	d.Reasons = append(d.Reasons, "authorization: identity holds the permission")
+
+	if rule, hasRule := e.Policy.Rules[req.Permission]; hasRule {
+		if okAnchor, reason := checkAnchor(rule, belief.Modalities); !okAnchor {
+			return deny("%s", reason)
+		} else if reason != "" {
+			d.Reasons = append(d.Reasons, reason)
+		}
+		if okOrigin, reason := checkOriginScope(rule, belief.Subject.Zone, req, e.Authz.Roles(identityID)); !okOrigin {
+			return deny("%s", reason)
+		} else if reason != "" {
+			d.Reasons = append(d.Reasons, reason)
+		}
+	}
 
 	res := e.Bands.Holds(band, *belief, e.presence(belief, now), now)
 	d.Reasons = append(d.Reasons, res.Reasons...)
