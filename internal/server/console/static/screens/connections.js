@@ -146,7 +146,7 @@ function providerDetail() {
       ${s && !s.reachable && s.problem ? html`<dt>Last error</dt><dd><code>${s.problem}</code></dd>` : ''}
       <dt>Roles read from</dt><dd><code>${p.rolesClaim}</code></dd>
       <dt>Audience</dt><dd>${p.audience ? html`<code>${p.audience}</code>` : 'Any'}</dd>
-      <dt>Connected by</dt><dd>${p.kind === 'keycloak' ? 'attest, with an administrator’s credential' : p.kind === 'config' ? 'A config file' : 'Hand, with a client made at the provider'}</dd>
+      <dt>Connected by</dt><dd>${p.kind === 'keycloak' ? 'OIDC (Keycloak wizard)' : p.kind === 'config' ? 'A config file' : 'OIDC (manual client)'}</dd>
     </dl></details>
     <div class="acts"><button class="btn" type="button" data-edit="provider">Connect again…</button></div>`;
 }
@@ -155,7 +155,7 @@ function providerEdit() {
   return html`<form data-form="provider" novalidate>
     ${pf.form(st.form, { publicUrl: st.settings.publicUrl })}
     <div id="provider-effects" aria-live="polite">${providerEffects()}</div>
-    <div class="acts"><button class="btn quiet" type="button" data-cancel>Cancel</button><span class="end"></span><button class="btn primary" type="submit" ${st.form.busy ? raw('aria-busy="true"') : ''}>${st.form.busy ? 'Connecting…' : 'Connect'}</button></div>
+    <div class="acts"><button class="btn quiet" type="button" data-cancel>Cancel</button><span class="end"></span><button class="btn primary" type="submit" ${st.form.busy ? raw('aria-busy="true"') : ''}>${pf.submitLabel(st.form)}</button></div>
   </form>`;
 }
 
@@ -244,6 +244,7 @@ function addressEffects() {
 function wire(main) {
   main.onclick = async (e) => {
     const t = /** @type {Element} */ (e.target);
+    if (st.editing === 'provider' && pf.click(st.form, e)) { draw(); return; }
     if (t.closest('[data-retry]')) { load(); return; }
     if (t.closest('[data-check]')) { st.checking = true; draw(); await check(); nav(); draw(); return; }
     const edit = t.closest('[data-edit]');
@@ -262,7 +263,7 @@ function wire(main) {
       navigate(href('connections', 'provider'));
       st.editing = 'provider';
       draw();
-      /** @type {HTMLElement|null} */ (main.querySelector('.detail [data-f="username"], .detail input'))?.focus();
+      /** @type {HTMLElement|null} */ (main.querySelector('.detail [data-f="url"], .detail input'))?.focus();
       return;
     }
     if (t.closest('[data-cancel]')) { st.editing = null; st.form.error = ''; draw(); /** @type {HTMLElement|null} */ (main.querySelector('[data-edit]'))?.focus(); }

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +33,7 @@ func TestCredentialDoesNotFollowRedirects(t *testing.T) {
 	defer kc.Close()
 
 	_, err := Keycloak{Client: Client}.Connect(t.Context(), Request{
-		URL: kc.URL, Realm: "r", Credential: Credential{Username: "u", Password: "pw-SEKRIT"},
+		URL: kc.URL, Realm: "r", Credential: Credential{ClientID: "svc", ClientSecret: "pw-SEKRIT"},
 		PublicURL: "http://attest.home", Roles: []string{"a", "b", "c"},
 	})
 	if err == nil || !strings.Contains(err.Error(), "redirect (307)") || strings.Contains(err.Error(), "SEKRIT") {
@@ -54,5 +55,17 @@ func TestDiscoveryBoundsTheBody(t *testing.T) {
 	defer big.Close()
 	if _, err := Discover(t.Context(), Client, big.URL); err == nil {
 		t.Fatal("read an unbounded discovery document")
+	}
+}
+
+func TestKeycloakRejectsPasswordGrant(t *testing.T) {
+	_, err := Keycloak{Client: Client}.Connect(t.Context(), Request{
+		URL: "https://idp.example.com", Realm: "r",
+		Credential: Credential{Username: "admin", Password: "secret"},
+		PublicURL:  "https://attest.example.com",
+		Roles:      []string{"attest-admin", "attest-producer", "attest-agent"},
+	})
+	if !errors.Is(err, ErrInput) || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("expected ErrInput rejecting password grant, got %v", err)
 	}
 }

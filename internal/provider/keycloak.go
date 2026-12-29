@@ -3,7 +3,6 @@ package provider
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,10 +12,11 @@ import (
 	"strings"
 )
 
-// Keycloak makes sure a realm has attest's roles and a public enrollment
-// client, and grants the admin role to the person who connected it. Every
-// step looks before it writes, so running it twice changes nothing the
-// second time, and it only ever adds to an existing client.
+// Keycloak connects attest to a Keycloak realm over OIDC only — never
+// username/password grants. Without a credential it verifies OIDC discovery
+// and binds the operator's PKCE public client directly (guided mode). With a
+// one-time OAuth2 service client (client_credentials) it ensures the roles
+// and public PKCE enrollment client idempotently, then logs out.
 type Keycloak struct{ Client *http.Client }
 
 const defaultEnrollClient = "attest-enroll"
@@ -30,8 +30,11 @@ func (k Keycloak) Connect(ctx context.Context, req Request) (Result, error) {
 		return Result{}, inputf("realm is required")
 	}
 	cred := req.Credential
-	if cred.user() == cred.service() {
-		return Result{}, inputf("give either username and password, or clientId and clientSecret")
+	if cred.user() {
+		return Result{}, inputf("username/password grants are not supported; use guided OIDC setup or an OAuth2 service client (client_credentials)")
+	}
+	if cred.service() && (cred.ClientID == "" || cred.ClientSecret == "") {
+		return Result{}, inputf("give both clientId and clientSecret for OAuth2 service-client setup, or leave both empty for guided OIDC setup")
 	}
 	public, err := url.Parse(strings.TrimRight(req.PublicURL, "/"))
 	if err != nil || public.Host == "" {
@@ -53,6 +56,13 @@ func (k Keycloak) Connect(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	res := Result{Issuer: issuer, ClientID: clientID, Changes: []Change{}}
+	if !cred.service() {
+		// Guided OIDC mode: operator creates the PKCE public client and roles
+		// in Keycloak; attest never requests or handles admin credentials.
+		return res, nil
+	}
+
 	a := &kcAdmin{client: noRedirects(k.Client), base: base, realm: url.PathEscape(req.Realm)}
 	logout, err := a.login(ctx, url.PathEscape(adminRealm), cred)
 	if err != nil {
@@ -60,14 +70,11 @@ func (k Keycloak) Connect(ctx context.Context, req Request) (Result, error) {
 	}
 	defer logout()
 
-	res := Result{Issuer: issuer, ClientID: clientID}
-	roles := map[string]map[string]any{}
 	for _, name := range req.Roles {
-		role, change, err := a.ensureRole(ctx, name)
+		_, change, err := a.ensureRole(ctx, name)
 		if err != nil {
 			return res, err
 		}
-		roles[name] = role
 		res.Changes = append(res.Changes, change)
 	}
 	change, err := a.ensureClient(ctx, clientID, public)
@@ -77,19 +84,12 @@ func (k Keycloak) Connect(ctx context.Context, req Request) (Result, error) {
 	res.Changes = append(res.Changes, change)
 
 	adminRole := req.Roles[0]
-	grant := Change{Object: "role grant", Name: adminRole, Action: "skipped"}
-	switch {
-	case cred.service():
-		grant.Note = "connected with a service client: grant " + adminRole + " to a person in Keycloak"
-	case adminRealm != req.Realm:
-		grant.Note = "the admin who connected lives in realm " + adminRealm + ": grant " + adminRole + " to a person in " + req.Realm
-	default:
-		grant, err = a.grant(ctx, roles[adminRole])
-		if err != nil {
-			return res, err
-		}
-	}
-	res.Changes = append(res.Changes, grant)
+	res.Changes = append(res.Changes, Change{
+		Object: "role grant",
+		Name:   adminRole,
+		Action: "skipped",
+		Note:   "connected with a service client: grant " + adminRole + " to a person in Keycloak",
+	})
 	return res, nil
 }
 
@@ -98,42 +98,15 @@ type kcAdmin struct {
 	base   string
 	realm  string
 	token  string
-	// subject is the admin token's sub: for a person, their user id in the
-	// realm the token came from.
-	subject string
 }
 
-// tokenSubject reads sub from a JWT without checking its signature. Only for
-// a token that came straight from the token endpoint over the back channel.
-func tokenSubject(raw string) string {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
-		return ""
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return ""
-	}
-	var claims struct {
-		Sub string `json:"sub"`
-	}
-	_ = json.Unmarshal(payload, &claims)
-	return claims.Sub
-}
-
-// login exchanges the credential for a short-lived admin token. The returned
-// func ends the session the token belongs to, where there is one.
+// login exchanges the OAuth2 service-client credential for a short-lived admin
+// token via client_credentials. The returned func ends the session if present.
 func (a *kcAdmin) login(ctx context.Context, realm string, cred Credential) (logout func(), err error) {
-	form := url.Values{}
-	if cred.user() {
-		form.Set("grant_type", "password")
-		form.Set("client_id", "admin-cli")
-		form.Set("username", cred.Username)
-		form.Set("password", cred.Password)
-	} else {
-		form.Set("grant_type", "client_credentials")
-		form.Set("client_id", cred.ClientID)
-		form.Set("client_secret", cred.ClientSecret)
+	form := url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {cred.ClientID},
+		"client_secret": {cred.ClientSecret},
 	}
 	tokenURL := a.base + "/realms/" + realm + "/protocol/openid-connect/token"
 	var tok struct {
@@ -151,15 +124,15 @@ func (a *kcAdmin) login(ctx context.Context, realm string, cred Credential) (log
 		return nil, fmt.Errorf("keycloak token endpoint returned no access token")
 	}
 	a.token = tok.AccessToken
-	a.subject = tokenSubject(tok.AccessToken)
 	return func() {
 		a.token = ""
 		if tok.RefreshToken == "" {
 			return
 		}
-		f := url.Values{"refresh_token": {tok.RefreshToken}, "client_id": {form.Get("client_id")}}
-		if cred.service() {
-			f.Set("client_secret", cred.ClientSecret)
+		f := url.Values{
+			"refresh_token": {tok.RefreshToken},
+			"client_id":     {cred.ClientID},
+			"client_secret": {cred.ClientSecret},
 		}
 		// Best effort: the token expires on its own regardless.
 		_, _, _ = a.send(context.WithoutCancel(ctx), http.MethodPost,
@@ -338,35 +311,4 @@ func add(c map[string]any, key, v string) bool {
 	}
 	c[key] = append(list, v)
 	return true
-}
-
-// grant gives the admin role to the person the admin token belongs to,
-// identified by the token's subject rather than a name lookup that could
-// match someone else.
-func (a *kcAdmin) grant(ctx context.Context, role map[string]any) (Change, error) {
-	name, _ := role["name"].(string)
-	change := Change{Object: "role grant", Name: name, Action: "found"}
-	if a.subject == "" {
-		change.Action, change.Note = "skipped", "the admin token names no user: grant "+name+" to a person in Keycloak"
-		return change, nil
-	}
-	change.Note = "to the admin who connected"
-	path := "/users/" + url.PathEscape(a.subject) + "/role-mappings/realm"
-	var held []map[string]any
-	status, err := a.admin(ctx, http.MethodGet, path, nil, &held)
-	if err != nil {
-		return change, err
-	}
-	if status == http.StatusNotFound {
-		change.Action, change.Note = "skipped", "the admin who connected is not a user of this realm"
-		return change, nil
-	}
-	if slices.ContainsFunc(held, func(r map[string]any) bool { return r["name"] == name }) {
-		return change, nil
-	}
-	if _, err := a.admin(ctx, http.MethodPost, path, []map[string]any{{"id": role["id"], "name": name}}, nil); err != nil {
-		return change, err
-	}
-	change.Action = "created"
-	return change, nil
 }

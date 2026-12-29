@@ -18,8 +18,9 @@ import (
 	"time"
 )
 
-// Credential is the one-time admin credential: a person's username and
-// password, or a service client's id and secret.
+// Credential is an optional one-time OAuth2 service-client credential
+// (client_credentials grant) for automated provider setup. Username/password
+// grants are not supported; leave all fields empty for guided OIDC setup.
 type Credential struct {
 	Username     string `json:"username,omitempty"`
 	Password     string `json:"password,omitempty"`
@@ -27,8 +28,8 @@ type Credential struct {
 	ClientSecret string `json:"clientSecret,omitempty"`
 }
 
-func (c Credential) user() bool    { return c.Username != "" }
-func (c Credential) service() bool { return c.ClientID != "" }
+func (c Credential) user() bool    { return c.Username != "" || c.Password != "" }
+func (c Credential) service() bool { return c.ClientID != "" || c.ClientSecret != "" }
 
 // Request is what a person fills in to connect a provider.
 type Request struct {
