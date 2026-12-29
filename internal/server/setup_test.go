@@ -245,15 +245,15 @@ func TestKeycloakConnectIsIdempotent(t *testing.T) {
 	now := time.Now()
 	srv, data := unconfigured(t, &now)
 	c := openSetup(t, srv)
-	ana := map[string]string{"username": "ana", "password": kcPassword}
+	svc := map[string]string{"clientId": kcServiceUser, "clientSecret": kcSecret}
 	// The redirect URI comes from the public URL.
-	c.do("POST", "/v1/settings/provider", connectKeycloak(ana, "", kc), http.StatusBadRequest, nil)
+	c.do("POST", "/v1/settings/provider", connectKeycloak(svc, "", kc), http.StatusBadRequest, nil)
 	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "https://attest.home"}, http.StatusOK, nil)
 
 	var first connectReply
-	c.do("POST", "/v1/settings/provider", connectKeycloak(ana, "", kc), http.StatusOK, &first)
+	c.do("POST", "/v1/settings/provider", connectKeycloak(svc, "", kc), http.StatusOK, &first)
 	want := "role attest-admin: created, role attest-producer: created, role attest-agent: created, " +
-		"client attest-enroll: created, role grant attest-admin: created"
+		"client attest-enroll: created, role grant attest-admin: skipped"
 	if got := actions(first); got != want {
 		t.Fatalf("first connect:\n got %s\nwant %s", got, want)
 	}
@@ -267,16 +267,15 @@ func TestKeycloakConnectIsIdempotent(t *testing.T) {
 		client["webOrigins"].([]any)[0] != "https://attest.home" {
 		t.Fatalf("enrollment client: %v", client)
 	}
-	if got := kc.mappings[kcAnaID]; len(got) != 1 || got[0]["name"] != "attest-admin" {
-		t.Fatalf("ana's realm roles: %v", got)
-	}
 
 	var second connectReply
-	c.do("POST", "/v1/settings/provider", connectKeycloak(ana, "", kc), http.StatusOK, &second)
-	if got := actions(second); got != strings.ReplaceAll(want, "created", "found") {
+	c.do("POST", "/v1/settings/provider", connectKeycloak(svc, "", kc), http.StatusOK, &second)
+	wantSecond := "role attest-admin: found, role attest-producer: found, role attest-agent: found, " +
+		"client attest-enroll: found, role grant attest-admin: skipped"
+	if got := actions(second); got != wantSecond {
 		t.Fatalf("second connect changed something: %s", got)
 	}
-	if len(kc.clients) != 1 || len(kc.mappings[kcAnaID]) != 1 {
+	if len(kc.clients) != 1 || len(kc.mappings) != 0 {
 		t.Fatal("second connect duplicated something")
 	}
 	if kc.logouts != 2 {
@@ -286,6 +285,39 @@ func TestKeycloakConnectIsIdempotent(t *testing.T) {
 	again, err := New(Config{Data: data, Fusion: perception.DefaultConfig()}, time.Now)
 	if err != nil || !again.cur().enrolling() || again.cur().settings.Provider != "keycloak" {
 		t.Fatalf("restart after connecting: %v", err)
+	}
+}
+
+func TestKeycloakGuidedOIDCConnect(t *testing.T) {
+	kc := newKeycloak(t)
+	now := time.Now()
+	srv, _ := unconfigured(t, &now)
+	c := openSetup(t, srv)
+	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "https://attest.home"}, http.StatusOK, nil)
+
+	var r connectReply
+	c.do("POST", "/v1/settings/provider", map[string]any{
+		"kind": "keycloak", "url": kc.srv.URL, "realm": kcRealm, "clientId": "my-pkce-client",
+	}, http.StatusOK, &r)
+	if r.Provider == nil || r.Provider.Kind != "keycloak" || r.Provider.ClientID != "my-pkce-client" || r.Provider.Issuer != kc.srv.URL+"/realms/home" {
+		t.Fatalf("unexpected guided OIDC reply: %+v", r.Provider)
+	}
+	if len(r.Changes) != 0 || kc.logouts != 0 || len(kc.clients) != 0 {
+		t.Fatalf("guided OIDC must not call Keycloak admin API: changes=%v logouts=%d clients=%d", r.Changes, kc.logouts, len(kc.clients))
+	}
+}
+
+func TestKeycloakPasswordGrantRejected(t *testing.T) {
+	kc := newKeycloak(t)
+	now := time.Now()
+	srv, _ := unconfigured(t, &now)
+	c := openSetup(t, srv)
+	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "https://attest.home"}, http.StatusOK, nil)
+
+	var r connectReply
+	c.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"username": "ana", "password": kcPassword}, "", kc), http.StatusBadRequest, &r)
+	if !strings.Contains(r.Error, "not supported") || srv.cur().oidc != nil {
+		t.Fatalf("expected 400 rejecting username/password grant and no stored provider, got %+v", r)
 	}
 }
 
@@ -327,11 +359,11 @@ func TestKeycloakPartialFailureStoresNothing(t *testing.T) {
 	srv, data := unconfigured(t, &now)
 	c := openSetup(t, srv)
 	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "http://attest.home"}, http.StatusOK, nil)
-	ana := map[string]string{"username": "ana", "password": kcPassword}
+	svc := map[string]string{"clientId": kcServiceUser, "clientSecret": kcSecret}
 
 	kc.fail("POST /clients")
 	var r connectReply
-	c.do("POST", "/v1/settings/provider", connectKeycloak(ana, "", kc), http.StatusBadGateway, &r)
+	c.do("POST", "/v1/settings/provider", connectKeycloak(svc, "", kc), http.StatusBadGateway, &r)
 	if !strings.Contains(r.Error, "disk full") || actions(r) !=
 		"role attest-admin: created, role attest-producer: created, role attest-agent: created" {
 		t.Fatalf("failed connect: %q, %s", r.Error, actions(r))
@@ -345,7 +377,7 @@ func TestKeycloakPartialFailureStoresNothing(t *testing.T) {
 	c.do("POST", "/v1/setup/complete", nil, http.StatusConflict, nil)
 
 	// Running it again finishes the job.
-	c.do("POST", "/v1/settings/provider", connectKeycloak(ana, "", kc), http.StatusOK, &r)
+	c.do("POST", "/v1/settings/provider", connectKeycloak(svc, "", kc), http.StatusOK, &r)
 	if got := actions(r); !strings.HasPrefix(got, "role attest-admin: found") || !strings.Contains(got, "client attest-enroll: created") {
 		t.Fatalf("retry: %s", got)
 	}
@@ -361,25 +393,15 @@ func TestAdminCredentialIsNeverKept(t *testing.T) {
 	srv, data := unconfigured(t, &now)
 	c := openSetup(t, srv)
 	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "http://attest.home"}, http.StatusOK, nil)
-	wrong := map[string]string{"username": "ana", "password": "pw-SEKRIT-wrong"}
+	wrong := map[string]string{"clientId": kcServiceUser, "clientSecret": "pw-SEKRIT-wrong"}
 	c.do("POST", "/v1/settings/provider", connectKeycloak(wrong, "", kc), http.StatusBadGateway, nil)
 	c.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"clientId": kcServiceUser, "clientSecret": kcSecret}, "", kc), http.StatusOK, nil)
-	c.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"username": "ana", "password": kcPassword}, "", kc), http.StatusOK, nil)
 	c.do("GET", "/v1/settings", nil, http.StatusOK, nil)
-	// Fail at every stage, with either kind of credential.
-	for _, stage := range []string{"GET /roles", "POST /roles", "GET /clients", "POST /clients", "GET /users", "POST /users"} {
-		for _, cred := range []map[string]string{
-			{"username": "ana", "password": kcPassword},
-			{"clientId": kcServiceUser, "clientSecret": kcSecret},
-		} {
-			broken := newKeycloak(t)
-			broken.fail(stage)
-			want := http.StatusBadGateway
-			if strings.Contains(stage, "users") && cred["clientId"] != "" {
-				want = http.StatusOK // a service client never touches users
-			}
-			c.do("POST", "/v1/settings/provider", connectKeycloak(cred, "", broken), want, nil)
-		}
+	// Fail at every stage with a service client credential.
+	for _, stage := range []string{"GET /roles", "POST /roles", "GET /clients", "POST /clients"} {
+		broken := newKeycloak(t)
+		broken.fail(stage)
+		c.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"clientId": kcServiceUser, "clientSecret": kcSecret}, "", broken), http.StatusBadGateway, nil)
 	}
 
 	raw, err := os.ReadFile(data)
@@ -681,7 +703,7 @@ func TestConnectStartedInSetupCannotLandAfterIt(t *testing.T) {
 		var r connectReply
 		// Its own console: the main one's helper is not safe to share.
 		slow := &console{t: t, base: c.base, c: c.c, csrf: c.csrf}
-		slow.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"username": "ana", "password": kcPassword}, "", kc), http.StatusConflict, &r)
+		slow.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"clientId": kcServiceUser, "clientSecret": kcSecret}, "", kc), http.StatusConflict, &r)
 		done <- &r
 	}()
 	// Wait until the connect is at the provider, then finish setup under it.

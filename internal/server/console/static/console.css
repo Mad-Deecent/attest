@@ -448,6 +448,38 @@ table.raw tr:last-child td { border-bottom: 0; }
 .chain li::before { content: ""; position: absolute; left: 9.5px; top: 25px; bottom: -8px; width: 1px; background: var(--rule-2); }
 .chain li:last-child::before { display: none; }
 .chain .st { width: 20px; height: 18px; display: grid; place-items: center; background: var(--pane); position: relative; z-index: 1; }
+
+/* ---------- Keycloak OIDC Setup Wizard ---------- */
+.wiz { margin-top: 16px; border: 1px solid var(--rule-2); border-radius: 8px; background: var(--sunk); padding: 14px 16px; }
+.wiz-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--rule); }
+.wiz-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
+.wiz-issuer { display: flex; align-items: center; gap: 10px; margin: 10px 0 14px; padding: 7px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--sunk); overflow-x: auto; }
+.wiz-issuer .kicker { margin: 0; white-space: nowrap; }
+.wiz-issuer code { font: 11.5px var(--mono); color: var(--ink-2); white-space: nowrap; }
+.wiz-list { list-style: none; padding: 0; margin: 10px 0 0; display: grid; gap: 10px; }
+.wiz-step { border: 1px solid var(--rule); border-radius: 6px; background: var(--pane); padding: 10px 12px; transition: border-color .15s; }
+.wiz-step.done { border-color: rgba(62,207,142,.38); }
+.wiz-step-head { display: flex; align-items: center; }
+.wiz-check { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; font-size: 13px; font-weight: 500; color: var(--ink); width: 100%; }
+.wiz-check input { accent-color: var(--ok); width: 14px; height: 14px; margin: 0; flex: none; }
+.wiz-num { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--rule-2); font: 500 11px var(--mono); color: var(--ink-2); flex: none; }
+.wiz-step.done .wiz-num { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+.wiz-step.done .wiz-title { color: var(--ink-2); text-decoration: line-through; }
+.wiz-step-body { margin-top: 8px; padding-left: 29px; display: grid; gap: 7px; }
+.wiz-note { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+.wiz-kv { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 8px 10px; align-items: center; font-size: 12px; color: var(--ink-3); }
+.wiz-kv .field { margin: 0; }
+.wiz-kv .field input { height: 30px; font: 12px var(--mono); }
+.wiz-flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.copy-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 3px 2px 8px; border: 1px solid var(--rule-2); border-radius: 5px; background: var(--sunk); }
+.copy-chip code { font: 11.5px var(--mono); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-btn { flex: none; height: 22px; padding: 0 7px; border: 1px solid var(--rule-2); border-radius: 4px; background: var(--pane); color: var(--ink-2); font: 500 11px var(--sans); cursor: pointer; }
+.copy-btn:hover { color: var(--ink); border-color: var(--ink-3); }
+.copy-btn.copied { color: var(--ok); border-color: rgba(62,207,142,.45); background: var(--ok-soft); }
+@media (max-width: 760px) {
+  .wiz-kv { grid-template-columns: 1fr; gap: 3px; }
+  .wiz-step-body { padding-left: 0; }
+}
 .chain .k { font: 500 11px var(--mono); color: var(--ink-3); padding-top: 1px; text-transform: uppercase; letter-spacing: .04em; }
 .chain .v b { font-weight: 500; color: var(--ink); }
 .chain .v .sub { display: block; font-size: 12px; color: var(--ink-2); margin-top: 2px; }

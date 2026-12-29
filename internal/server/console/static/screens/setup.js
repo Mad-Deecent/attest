@@ -63,6 +63,7 @@ export async function setupFlow(app) {
 
   app.onclick = async (e) => {
     const t = /** @type {Element} */ (e.target);
+    if (pf.click(s.form, e)) { draw(false); return; }
     if (t.closest('[data-back]')) { s.error = ''; s.step = Math.max(2, s.step - 1); draw(); return; }
     if (t.closest('[data-reconnect]')) { s.reconnect = true; s.form = pf.blank(s.settings.provider); draw(false); app.querySelector('input')?.focus(); return; }
     if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; draw(); }
@@ -222,13 +223,13 @@ function view(s) {
     const connected = p && !s.reconnect;
     body = html`<form data-step="3" novalidate>
       <h1 tabindex="-1">Connect your identity provider</h1>
-      <p class="lede">People, their accounts and their roles stay in your identity provider. attest signs in to it once and adds what it needs: three roles, and a sign-in client for enrollment and this console.</p>
+      <p class="lede">attest connects over OIDC only — never username and password. Pick how you want to configure your client and follow the steps below.</p>
       ${connected
         ? html`<dl class="kv"><dt>Connected to</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer)}</dd><dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd></dl>
           ${s.form.changes.length ? pf.changesView(s.form.changes, s.form.adminRole, 'What attest did') : ''}
           <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><span class="btns"><button class="btn quiet" type="button" data-reconnect>Connect again</button><button class="btn primary" type="button" data-next>Continue</button></span></div>`
         : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl })}
-          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${s.form.busy ? raw('aria-busy="true"') : ''}>${s.form.busy ? 'Connecting…' : s.form.kind === 'keycloak' ? 'Connect Keycloak' : 'Connect'}</button></div>`}
+          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${s.form.busy ? raw('aria-busy="true"') : ''}>${pf.submitLabel(s.form)}</button></div>`}
       </form>`;
   } else {
     const p = s.settings.provider || {};
