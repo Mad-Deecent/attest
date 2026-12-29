@@ -289,7 +289,19 @@ func TestKeycloakConnectIsIdempotent(t *testing.T) {
 }
 
 func TestKeycloakGuidedOIDCConnect(t *testing.T) {
-	kc := newKeycloak(t)
+	var seen []string
+	var srvURL string
+	disc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/realms/home/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srvURL + "/realms/home"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer disc.Close()
+	srvURL = disc.URL
+
 	now := time.Now()
 	srv, _ := unconfigured(t, &now)
 	c := openSetup(t, srv)
@@ -297,27 +309,45 @@ func TestKeycloakGuidedOIDCConnect(t *testing.T) {
 
 	var r connectReply
 	c.do("POST", "/v1/settings/provider", map[string]any{
-		"kind": "keycloak", "url": kc.srv.URL, "realm": kcRealm, "clientId": "my-pkce-client",
+		"kind": "keycloak", "url": srvURL, "realm": kcRealm, "clientId": "my-pkce-client",
 	}, http.StatusOK, &r)
-	if r.Provider == nil || r.Provider.Kind != "keycloak" || r.Provider.ClientID != "my-pkce-client" || r.Provider.Issuer != kc.srv.URL+"/realms/home" {
+	if r.Provider == nil || r.Provider.Kind != "keycloak" || r.Provider.ClientID != "my-pkce-client" || r.Provider.Issuer != srvURL+"/realms/home" {
 		t.Fatalf("unexpected guided OIDC reply: %+v", r.Provider)
 	}
-	if len(r.Changes) != 0 || kc.logouts != 0 || len(kc.clients) != 0 {
-		t.Fatalf("guided OIDC must not call Keycloak admin API: changes=%v logouts=%d clients=%d", r.Changes, kc.logouts, len(kc.clients))
+	if len(r.Changes) != 0 {
+		t.Fatalf("expected no provisioning changes in guided mode, got %+v", r.Changes)
+	}
+	if len(seen) != 1 || seen[0] != "GET /realms/home/.well-known/openid-configuration" {
+		t.Fatalf("guided OIDC must perform discovery only, saw requests: %v", seen)
 	}
 }
 
-func TestKeycloakPasswordGrantRejected(t *testing.T) {
+func TestKeycloakInvalidCredentialsRejected(t *testing.T) {
 	kc := newKeycloak(t)
 	now := time.Now()
 	srv, _ := unconfigured(t, &now)
 	c := openSetup(t, srv)
 	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": "https://attest.home"}, http.StatusOK, nil)
 
-	var r connectReply
-	c.do("POST", "/v1/settings/provider", connectKeycloak(map[string]string{"username": "ana", "password": kcPassword}, "", kc), http.StatusBadRequest, &r)
-	if !strings.Contains(r.Error, "not supported") || srv.cur().oidc != nil {
-		t.Fatalf("expected 400 rejecting username/password grant and no stored provider, got %+v", r)
+	cases := []struct {
+		name string
+		cred map[string]string
+	}{
+		{"username-only", map[string]string{"username": "ana"}},
+		{"password-only", map[string]string{"password": kcPassword}},
+		{"username-and-password", map[string]string{"username": "ana", "password": kcPassword}},
+		{"clientId-only", map[string]string{"clientId": kcServiceUser}},
+		{"clientSecret-only", map[string]string{"clientSecret": kcSecret}},
+		{"mixed-user-and-service", map[string]string{"username": "ana", "clientId": kcServiceUser, "clientSecret": kcSecret}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var r connectReply
+			c.do("POST", "/v1/settings/provider", connectKeycloak(tc.cred, "", kc), http.StatusBadRequest, &r)
+			if srv.cur().oidc != nil {
+				t.Fatalf("%s: rejected credential still stored a provider", tc.name)
+			}
+		})
 	}
 }
 

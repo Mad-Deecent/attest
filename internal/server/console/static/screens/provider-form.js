@@ -176,7 +176,7 @@ export function form(st, ctx) {
         <h3>${st.auth === 'oidc' ? 'Keycloak PKCE client walkthrough' : 'OAuth2 service client walkthrough'}</h3>
         <span class="pill live">OIDC only</span>
       </div>
-      ${st.auth === 'oidc' ? kcGuidedSteps : kcServiceSteps}
+      ${st.auth === 'oidc' ? html`<p class="wiz-note mt-8">Guided mode verifies Keycloak’s OIDC discovery endpoint only — attest can’t inspect your client before first sign-in. Complete all 4 steps below before signing in.</p>${kcGuidedSteps}` : kcServiceSteps}
     </div>`;
 
   const manual = html`
@@ -223,13 +223,28 @@ export function click(st, e) {
   const copyBtn = /** @type {HTMLButtonElement|null} */ (t.closest('[data-copy]'));
   if (copyBtn) {
     const val = copyBtn.dataset.copy || '';
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(val).catch(() => {});
-    }
     const prev = copyBtn.textContent;
-    copyBtn.textContent = 'Copied';
-    copyBtn.classList.add('copied');
-    setTimeout(() => { copyBtn.textContent = prev; copyBtn.classList.remove('copied'); }, 1400);
+    const flash = (/** @type {string} */ label, /** @type {string} */ cls) => {
+      copyBtn.textContent = label;
+      copyBtn.classList.add(cls);
+      setTimeout(() => { copyBtn.textContent = prev; copyBtn.classList.remove(cls); }, 1600);
+    };
+    const fallbackSelect = () => {
+      const code = copyBtn.closest('.copy-chip')?.querySelector('code');
+      if (code && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      flash('Press ⌘/Ctrl+C', 'copied-warn');
+    };
+    if (!navigator.clipboard?.writeText) {
+      fallbackSelect();
+      return false;
+    }
+    navigator.clipboard.writeText(val).then(() => flash('Copied', 'copied'), fallbackSelect);
     return false;
   }
   const chk = /** @type {HTMLInputElement|null} */ (t.closest('[data-wiz-step]'));
@@ -248,8 +263,18 @@ export function click(st, e) {
  */
 export function input(st, e) {
   const t = /** @type {HTMLInputElement} */ (e.target);
-  if (t.dataset.kind) { st.kind = /** @type {any} */ (t.dataset.kind); st.error = ''; return true; }
-  if (t.dataset.auth) { st.auth = /** @type {any} */ (t.dataset.auth); st.error = ''; return true; }
+  if (t.dataset.kind) {
+    st.kind = /** @type {any} */ (t.dataset.kind);
+    if (st.kind !== 'keycloak') st.clientSecret = '';
+    st.error = '';
+    return true;
+  }
+  if (t.dataset.auth) {
+    st.auth = /** @type {any} */ (t.dataset.auth);
+    if (st.auth !== 'service') st.clientSecret = '';
+    st.error = '';
+    return true;
+  }
   const key = t.dataset.f;
   if (key && key in st) { /** @type {any} */ (st)[key] = t.value; }
 
@@ -320,13 +345,14 @@ export async function connect(st) {
     st.changes = res.changes || [];
     st.adminRole = res.provider?.roles?.admin || st.adminRole;
     st.done = true;
-    st.clientSecret = '';
     return res.provider;
   } catch (e) {
     st.error = connectError(e, st);
     st.changes = (e instanceof ApiError && e.body?.changes) || [];
     throw e;
   } finally {
+    // Discard the one-time service client secret whether provisioning succeeded or failed.
+    st.clientSecret = '';
     st.busy = false;
   }
 }
