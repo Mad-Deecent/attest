@@ -16,6 +16,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/assurance"
 	"github.com/mad-deecent/attest/internal/decision"
+	"github.com/mad-deecent/attest/internal/integration"
 	"github.com/mad-deecent/attest/internal/provider"
 )
 
@@ -28,9 +29,10 @@ type Settings struct {
 	SetupComplete bool   `json:"setupComplete"`
 	PublicURL     string `json:"publicUrl,omitempty"`
 	// Provider says how the connection was made: keycloak, oidc, or config.
-	Provider string          `json:"provider,omitempty"`
-	OIDC     *OIDCConfig     `json:"oidc,omitempty"`
-	Policy   decision.Policy `json:"policy"`
+	Provider     string                    `json:"provider,omitempty"`
+	OIDC         *OIDCConfig               `json:"oidc,omitempty"`
+	Policy       decision.Policy           `json:"policy"`
+	Integrations []integration.Integration `json:"integrations,omitempty"`
 	// Seeds are digests of the config-file values last applied, per field.
 	// A config file value is applied again only when it changes, so editing
 	// the file still works and a restart does not undo changes made since.
@@ -76,10 +78,17 @@ func (s *Server) build(st Settings) (*live, error) {
 	if l.oidc != nil && l.oidc.cfg.ClientID != "" && l.public == nil {
 		return nil, errors.New("publicUrl must be an absolute http(s) URL when oidc.clientId is set")
 	}
+	authz := decision.Authorizer(s.rbac)
+	if len(st.Policy.Rules) > 0 {
+		authz = &decision.CompositeAuthorizer{
+			Base:  s.rbac,
+			Rules: st.Policy.Rules,
+		}
+	}
 	l.evaluator = &decision.Evaluator{
 		Policy:      st.Policy,
 		Fusion:      s.fusion,
-		Authz:       s.rbac,
+		Authz:       authz,
 		Delegations: s.delegations,
 		Bands:       assurance.Static{},
 	}

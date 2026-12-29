@@ -1,0 +1,99 @@
+# attest
+
+An evidence-driven identity assurance layer that fuses perishable signals from sensors and camera integrations into short-lived beliefs, classifies them into assurance bands, and gates agent actions against existing identity providers and authorization engines.
+
+## Language
+
+### Core identity & perception
+
+**Identity**:
+A canonical person record identified solely by an immutable UUID, optionally linked to an account at an identity provider. It holds no biometrics.
+_Avoid_: User account, profile, principal (reserve principal for the external IdP account)
+
+**External Principal**:
+An account in an external identity provider (such as Keycloak or Ory) identified by issuer and subject, linked one-way to an **Identity** to supply read-only roles and groups.
+_Avoid_: Local user, login
+
+**Source Alias**:
+A person label emitted by an external **Integration** (such as a camera face-recognition name) explicitly aligned to one canonical **Identity**.
+_Avoid_: Username, display name, auto-merged identity
+
+**SubjectRef**:
+An opaque, source-bound perception lifetime (one tracked person, one spoken utterance) tagged with a zone context. It is not a person.
+_Avoid_: Session, user, identity
+
+**Evidence**:
+A calibrated report from a **Producer** about a **SubjectRef**, expressed as log-likelihood ratios over candidate **Identities** (or empty when nobody matched).
+_Avoid_: Confidence score, raw biometric, assertion
+
+**Association**:
+An explicit assertion that two **SubjectRefs** belong to the same perceived someone, required before **Evidence** from separate subjects can fuse.
+_Avoid_: Merge, identity link
+
+**Belief**:
+The transient posterior distribution over who a **SubjectRef** is, resolving to `resolved`, `unknown`, `ambiguous`, or `conflicted`. Ambiguity always resolves to no leader.
+_Avoid_: Credential, login session, token
+
+**Calibration Profile**:
+A versioned mapping fitted on real trials that converts a **Producer**'s raw similarity scores into honest log-likelihood ratios.
+_Avoid_: Threshold, sensitivity slider
+
+### Assurance & policy
+
+**Assurance Band**:
+A named predicate over a **Belief** combining minimum posterior confidence, maximum evidence age, minimum independent modality groups, and optional co-presence (`floor`, `presumed`, `confident`, `corroborated`).
+_Avoid_: Trust tier, risk level
+
+**Modality Anchor**:
+The physical property determining how a modality proves location: line-of-sight modalities (such as `face`) anchor a subject inside a zone, whereas acoustic modalities (such as `voice`) corroborate identity and carry cross-zone bleed risk.
+_Avoid_: Generic sensor input
+
+**Origin Zone**:
+The zone where a subject is currently perceived when a **Decision** is evaluated.
+_Avoid_: Source room, user location
+
+**Target**:
+The zone or specific device an agent requests to act upon; defaults to requiring **Origin Zone** equality unless cross-zone access is explicitly enabled.
+_Avoid_: Scope, destination
+
+**Permission**:
+A named capability governed by a minimum **Assurance Band**, allowed agents, role/group rules, optional **FGA Check**, and **Origin Zone** scope.
+_Avoid_: Action (when talking about policy rules)
+
+**Delegation**:
+A person's explicit, revocable grant permitting an agent to request specific **Permissions** on their behalf once recognized.
+_Avoid_: Role assignment, standing token
+
+**Guardrail**:
+An administrator-imposed restriction on a **Delegation** (zones, band ceiling, or expiry) shown read-only to the person it constrains.
+_Avoid_: Override, admin grant
+
+**FGA Check**:
+A relationship-based authorization query sent to an external engine (such as OpenFGA, SpiceDB, or Ory Keto), optionally pushing live assurance band and zone context.
+_Avoid_: Role matrix, ACL
+
+**Decision**:
+The explainable three-party verdict (`allow` or `deny`) answering whether an agent may exercise a **Permission** for the believed **Identity** right now, carrying its causal chain and `validUntil`.
+_Avoid_: Auth response, token check
+
+### Integrations & operations
+
+**Producer**:
+An authenticated source of **Evidence** (voice, face, or track associator) operating outside **attest** so raw media and biometric templates stay local to the producer.
+_Avoid_: Sensor agent, plugin, collector
+
+**Integration**:
+A first-class connector that adapts an external NVR or perception system (such as UniFi Protect or Frigate NVR) into **Evidence**, camera-to-zone mappings, and **Source Aliases**.
+_Avoid_: Driver, sync job
+
+**Transport**:
+The wire protocol carrying **Evidence** or erasure hooks between a **Producer** or **Integration** and **attest** (`HTTP/OIDC`, `MQTT`, `Signed Webhook`, or `gRPC`).
+_Avoid_: Pipeline, webhook (when speaking generally)
+
+**Voice Bolt-on**:
+Routing live camera audio streams (`RTSPS` or `go2rtc`) from a connected **Integration** into an external voice **Producer** to add speaker attribution and a second independent modality.
+_Avoid_: Built-in microphone, audio recording
+
+**Shadow Mode**:
+An observe-only registration state where incoming **Evidence** is validated and tracked for schema and calibration drift without affecting live **Beliefs**, zone reachability, or **Decisions**.
+_Avoid_: Dry run, disabled, test mode

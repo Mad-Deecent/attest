@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -count=1 -race ./...
+
+  helm-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint chart
+        run: helm lint charts/attest
+      - name: Render default values
+        run: helm template attest charts/attest > /dev/null
+      - name: Render ingress, digest, and service.port overrides
+        run: |
+          helm template attest charts/attest \
+            --set ingress.enabled=true \
+            --set ingress.className=nginx \
+            --set 'ingress.hosts[0].host=attest.example.com' \
+            --set 'ingress.hosts[0].paths[0].path=/' \
+            --set 'ingress.hosts[0].paths[0].pathType=Prefix' \
+            --set 'ingress.tls[0].hosts[0]=attest.example.com' \
+            --set service.port=80 \
+            --set 'image.tag=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > /tmp/rendered.yaml
+          python3 - <<'PY'
+          import yaml
+          docs = list(yaml.safe_load_all(open("/tmp/rendered.yaml")))
+          svc = next(d for d in docs if d and d.get("kind") == "Service")
+          dep = next(d for d in docs if d and d.get("kind") == "Deployment")
+          assert svc["spec"]["ports"][0]["port"] == 80, svc["spec"]["ports"]
+          assert svc["spec"]["ports"][0]["targetPort"] == "http", svc["spec"]["ports"]
+          assert dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8420
+          print("service.port=80 / containerPort=8420 separation verified")
+          PY
+
+  docker-build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: attest:ci

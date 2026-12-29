@@ -1,0 +1,19 @@
+attest has been deployed.
+
+1. Read the one-time setup code from the pod logs:
+
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "attest.fullname" . }} | grep "One-time setup code"
+
+2. Open the first-run setup wizard in your browser:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+   http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}/
+{{- end }}
+{{- else }}
+
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "attest.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+   Then visit http://127.0.0.1:{{ .Values.service.port }}/
+{{- end }}
+
+3. Enter the setup code, confirm the public URL, and connect your identity provider (Keycloak one-step setup or generic OIDC).
+   Once setup is complete, the setup code is disabled and stored state persists at {{ .Values.attest.dataFile }}.

@@ -16,6 +16,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
+	"github.com/mad-deecent/attest/internal/integration"
 	"github.com/mad-deecent/attest/internal/perception"
 )
 
@@ -89,6 +90,9 @@ type Server struct {
 	registry    *identity.Registry
 	fusion      *perception.Fusion
 	delegations *decision.Delegations
+	ledger         *decision.Ledger
+	shadowLog      *integration.ShadowLog
+	webhookReplays *integration.ReplayCache
 	rbac        *decision.RBAC
 	enroll      *enrollment
 	setup       *setup
@@ -138,6 +142,9 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		registry:    registry,
 		fusion:      perception.NewFusion(cfg.Fusion, registry),
 		delegations: decision.NewDelegations(),
+		ledger:         decision.NewLedger(500),
+		shadowLog:      integration.NewShadowLog(200),
+		webhookReplays: integration.NewReplayCache(300 * time.Second),
 		rbac:        decision.NewRBAC(seedRoles),
 		enroll:      newEnrollment(cfg.Enroll),
 		setup:       &setup{},
@@ -175,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	s.setupRoutes(mux)
 	s.settingsRoutes(mux)
 	s.consoleRoutes(mux)
+	s.integrationRoutes(mux)
 
 	// Admin endpoints take a bearer token or a console session, never the
 	// setup session.
@@ -185,6 +193,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/delegations", s.asConsoleAdmin(s.listDelegations))
 	mux.HandleFunc("POST /v1/delegations", s.asConsoleAdmin(s.addDelegation))
 	mux.HandleFunc("DELETE /v1/delegations/{id}", s.asConsoleAdmin(s.revokeDelegation))
+	mux.HandleFunc("GET /v1/presence", s.asConsoleAdmin(s.listPresence))
+	mux.HandleFunc("GET /v1/decisions", s.asConsoleAdmin(s.listDecisions))
+	mux.HandleFunc("POST /v1/decisions/simulate", s.asConsoleAdmin(s.simulateDecision))
 
 	mux.HandleFunc("POST /v1/evidence", s.as(KindProducer, s.postEvidence))
 	mux.HandleFunc("POST /v1/associations", s.as(KindProducer, s.postAssociation))
@@ -411,7 +422,23 @@ func (s *Server) postDecision(w http.ResponseWriter, r *http.Request, p Principa
 		return
 	}
 	req.Agent = p.ID
-	reply(w, http.StatusOK, s.cur().evaluator.Decide(req, s.now()))
+	now := s.now()
+	dec := s.cur().evaluator.Decide(req, now)
+	entry := decision.LedgerEntry{
+		RecordedAt: now,
+		Subject:    req.Subject,
+		Decision:   dec,
+	}
+	if req.Subject != "" {
+		if b := s.fusion.Current(req.Subject, now); b != nil {
+			entry.Zone = b.Subject.Zone
+			entry.BeliefState = string(b.State)
+			entry.Confidence = b.Confidence
+			entry.Modalities = b.Modalities
+		}
+	}
+	s.ledger.Record(entry)
+	reply(w, http.StatusOK, dec)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, into any) bool {

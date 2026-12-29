@@ -18,6 +18,9 @@ type Band struct {
 	// MinModalities is the number of independent modality groups that must
 	// support the leader.
 	MinModalities int `json:"minModalities,omitempty"`
+	// RequiredModalities lists specific modality groups that must support the
+	// leader (for example, "face" as a spatial anchor to prevent voice bleed).
+	RequiredModalities []string `json:"requiredModalities,omitempty"`
 	// CoPresence lists roles that must also be believed present, held by
 	// someone other than the subject, in the subject's zone.
 	CoPresence []string `json:"coPresence,omitempty"`
@@ -73,6 +76,16 @@ func (Static) Holds(b Band, belief perception.Belief, present func(role string) 
 		n := len(belief.Modalities)
 		pass := n >= b.MinModalities
 		check(pass, "modalities %d %s min %d", n, cmp(pass, ">=", "<"), b.MinModalities)
+	}
+	for _, req := range b.RequiredModalities {
+		pass := false
+		for _, m := range belief.Modalities {
+			if m == req {
+				pass = true
+				break
+			}
+		}
+		check(pass, "required modality %s: %s", req, cmp(pass, "present", "absent"))
 	}
 	for _, role := range b.CoPresence {
 		pass := present(role)

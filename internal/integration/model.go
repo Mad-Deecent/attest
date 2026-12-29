@@ -1,0 +1,141 @@
+// Package integration adapts external perception and NVR systems (such as
+// UniFi Protect and Frigate NVR) into calibrated perception.Evidence while
+// keeping raw media, embeddings, and vendor labels outside attest's core.
+package integration
+
+import (
+	"math"
+	"time"
+)
+
+const (
+	KindUniFiProtect = "unifi-protect"
+	KindFrigate      = "frigate"
+	KindVoiceBolton  = "voice-bolton"
+	KindCustom       = "custom"
+
+	ModeShadow = "shadow"
+	ModeActive = "active"
+)
+
+// Integration connects one external NVR, camera system, or perception service.
+// New integrations start in ModeShadow so events are validated and observed
+// without influencing live beliefs or zone coverage until promoted.
+type Integration struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Kind          string        `json:"kind"` // unifi-protect | frigate | voice-bolton | custom
+	Host          string        `json:"host,omitempty"`
+	Protocol      string        `json:"protocol,omitempty"` // ws+webhook | mqtt+go2rtc | http-oidc | webhook | grpc
+	Endpoint      string        `json:"endpoint,omitempty"`
+	WebhookSecret string        `json:"webhookSecret,omitempty"`
+	Calibration   string        `json:"calibration,omitempty"`
+	Mode          string        `json:"mode"` // shadow | active
+	Modality      string        `json:"modality,omitempty"`
+	EnrollURL     string        `json:"enrollUrl,omitempty"`
+	ErasureHook   string        `json:"erasureHook,omitempty"`
+	Cameras       []Camera      `json:"cameras,omitempty"`
+	Aliases       []SourceAlias `json:"aliases,omitempty"`
+	CreatedAt     time.Time     `json:"createdAt"`
+	UpdatedAt     time.Time     `json:"updatedAt"`
+}
+
+// Camera binds an external camera ID to an attest zone and optionally routes
+// its RTSPS or go2rtc audio stream to attest-voice as a Voice Bolt-on.
+type Camera struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Zone        string `json:"zone"`
+	FaceRec     bool   `json:"faceRec"`
+	VoiceBolton bool   `json:"voiceBolton"`
+	AudioStream string `json:"audioStream,omitempty"`
+}
+
+// SourceAlias explicitly maps an external face/speaker label (such as
+// "Natalie" from UniFi Protect) to one canonical attest Identity UUID.
+type SourceAlias struct {
+	SourceLabel string     `json:"sourceLabel"`
+	IdentityID  string     `json:"identityId,omitempty"`
+	LastSeenAt  *time.Time `json:"lastSeenAt,omitempty"`
+	LastScore   float64    `json:"lastScore,omitempty"`
+}
+
+// CalibrationProfile converts a producer's raw similarity score in [0, 1]
+// into a clamped log-likelihood ratio.
+type CalibrationProfile struct {
+	ID     string
+	Center float64 // score where LLR = 0
+	Slope  float64 // steepness
+	MaxLLR float64 // absolute clamp
+}
+
+var defaultProfiles = map[string]CalibrationProfile{
+	"protect-face-v1":    {ID: "protect-face-v1", Center: 0.55, Slope: 14.0, MaxLLR: 8.0},
+	"frigate-arcface-v1": {ID: "frigate-arcface-v1", Center: 0.55, Slope: 14.0, MaxLLR: 8.0},
+	"voice-eres2net-v2":  {ID: "voice-eres2net-v2", Center: 0.35, Slope: 16.0, MaxLLR: 8.0},
+	"generic-v1":         {ID: "generic-v1", Center: 0.50, Slope: 12.0, MaxLLR: 8.0},
+}
+
+// LookupCalibration returns a known calibration profile or generic-v1.
+func LookupCalibration(id string) CalibrationProfile {
+	if p, ok := defaultProfiles[id]; ok {
+		return p
+	}
+	return defaultProfiles["generic-v1"]
+}
+
+// ScoreToLLR maps a similarity score in [0, 1] to a bounded LLR.
+func (c CalibrationProfile) ScoreToLLR(score float64) float64 {
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return 0
+	}
+	llr := c.Slope * (score - c.Center)
+	if llr > c.MaxLLR {
+		return c.MaxLLR
+	}
+	if llr < -c.MaxLLR {
+		return -c.MaxLLR
+	}
+	return llr
+}
+
+// ShadowRecord captures one event ingested while an integration is in ModeShadow.
+type ShadowRecord struct {
+	IntegrationID string    `json:"integrationId"`
+	ReceivedAt    time.Time `json:"receivedAt"`
+	CameraID      string    `json:"cameraId,omitempty"`
+	Zone          string    `json:"zone,omitempty"`
+	SourceLabel   string    `json:"sourceLabel,omitempty"`
+	IdentityID    string    `json:"identityId,omitempty"`
+	RawScore      float64   `json:"rawScore"`
+	LLR           float64   `json:"llr"`
+	Aligned       bool      `json:"aligned"`
+}
+
+// ZoneCoverage summarizes which active modalities cover a zone.
+// Shadow-mode integrations never elevate coverage.
+type ZoneCoverage struct {
+	Zone         string   `json:"zone"`
+	FaceSources  []string `json:"faceSources"`
+	VoiceSources []string `json:"voiceSources"`
+	MaxBand      string   `json:"maxBand"` // floor | confident | corroborated
+	HasAnchor    bool     `json:"hasAnchor"`
+}
+
+func (ig Integration) cameraZone(cameraID string) string {
+	for _, c := range ig.Cameras {
+		if c.ID == cameraID {
+			return c.Zone
+		}
+	}
+	return ""
+}
+
+func (ig Integration) resolveAlias(label string) string {
+	for _, a := range ig.Aliases {
+		if a.SourceLabel == label {
+			return a.IdentityID
+		}
+	}
+	return ""
+}

@@ -10,17 +10,22 @@ import { signIn, noAccess } from './screens/signin.js';
 import { connections } from './screens/connections.js';
 import { policy } from './screens/policy.js';
 import { identities } from './screens/identities.js';
+import { presence } from './screens/presence.js';
+import { decisions } from './screens/decisions.js';
+import { sensors } from './screens/sensors.js';
 
 /** @type {Record<string, import('./lib/shell.js').Screen>} */
-const SCREENS = { identities, policy, connections };
-const HOME = 'policy';
+const SCREENS = { presence, decisions, policy, identities, sensors, connections };
+const HOME = 'presence';
 
 const app = /** @type {HTMLElement} */ (document.getElementById('app'));
 
 try {
   const theme = localStorage.getItem('attest.theme');
-  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
-} catch { /* private mode */ }
+  document.documentElement.dataset.theme = (theme === 'light' || theme === 'dark') ? theme : 'dark';
+} catch {
+  document.documentElement.dataset.theme = 'dark';
+}
 
 async function boot() {
   let info;
@@ -73,7 +78,7 @@ function show(main, r) {
   if (!screen) { navigate(href(HOME), true); return; }
   const fresh = main.dataset.domain !== r.domain;
   main.dataset.domain = r.domain;
-  document.title = `${screen === policy ? 'Policy' : screen === connections ? 'Connections' : 'Identities'} · attest`;
+  document.title = `${screen.id[0].toUpperCase() + screen.id.slice(1)} · attest`;
   nav(r.domain);
   screen.show(main, r);
   if (fresh) /** @type {HTMLElement|null} */ (main.querySelector('#h1'))?.focus({ preventScroll: true });
