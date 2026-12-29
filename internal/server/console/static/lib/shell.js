@@ -13,8 +13,10 @@ import { navigate, href } from './router.js';
 
 /** @type {Domain[]} */
 export const DOMAINS = [
-  { id: 'identities', name: 'Identities', key: 'i', icon: '<circle cx="10" cy="7.5" r="3"/><path d="M4 16.5c1.2-3 3.4-4.3 6-4.3s4.8 1.3 6 4.3"/>' },
+  { id: 'presence', name: 'Presence', key: 'p', icon: '<circle cx="10" cy="10" r="2.2"/><circle cx="10" cy="10" r="6.5"/>' },
+  { id: 'decisions', name: 'Decisions', key: 'd', icon: '<path d="M4 5.5h12M4 10h12M4 14.5h7"/>' },
   { id: 'policy', name: 'Policy', key: 'o', icon: '<path d="M4 4h12v12H4zM4 10h12M10 4v12"/>' },
+  { id: 'identities', name: 'Identities', key: 'i', icon: '<circle cx="10" cy="7.5" r="3"/><path d="M4 16.5c1.2-3 3.4-4.3 6-4.3s4.8 1.3 6 4.3"/>' },
 ];
 /** @type {Domain[]} */
 export const SECONDARY = [
