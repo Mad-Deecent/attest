@@ -22,20 +22,27 @@ func NewReplayCache(ttl time.Duration) *ReplayCache {
 	return &ReplayCache{ttl: ttl, seen: map[string]time.Time{}}
 }
 
-// Record returns true if key was already seen within TTL (duplicate delivery),
-// or records key and returns false.
+// Record returns true if key is still retained (duplicate delivery), or records
+// key for r.ttl and returns false.
 func (r *ReplayCache) Record(key string, now time.Time) bool {
+	return r.RecordUntil(key, now.Add(r.ttl), now)
+}
+
+// RecordUntil retains key through expiresAt inclusive (matching VerifyHMAC's
+// inclusive skew boundary so future-dated deliveries cannot be replayed after
+// early eviction).
+func (r *ReplayCache) RecordUntil(key string, expiresAt, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, exp := range r.seen {
-		if !now.Before(exp) {
+		if now.After(exp) {
 			delete(r.seen, k)
 		}
 	}
-	if exp, ok := r.seen[key]; ok && now.Before(exp) {
+	if exp, ok := r.seen[key]; ok && !now.After(exp) {
 		return true
 	}
-	r.seen[key] = now.Add(r.ttl)
+	r.seen[key] = expiresAt
 	return false
 }
 

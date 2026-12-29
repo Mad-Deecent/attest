@@ -223,11 +223,12 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	sigHeader := r.Header.Get("X-Attest-Signature")
 	tsHeader := r.Header.Get("X-Attest-Timestamp")
-	if err := integration.VerifyHMAC(ig.WebhookSecret, body, sigHeader, tsHeader, now); err != nil {
+	signedAt, macHex, err := integration.VerifyHMAC(ig.WebhookSecret, body, sigHeader, tsHeader, now)
+	if err != nil {
 		fail(w, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if s.webhookReplays.Record(ig.ID+":"+sigHeader, now) {
+	if s.webhookReplays.RecordUntil(ig.ID+":"+macHex, signedAt.Add(integration.MaxSignatureSkew()), now) {
 		fail(w, http.StatusConflict, "duplicate webhook delivery")
 		return
 	}

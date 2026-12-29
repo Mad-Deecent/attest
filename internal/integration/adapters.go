@@ -20,28 +20,31 @@ const maxSignatureSkew = 300 * time.Second
 
 // VerifyHMAC checks a webhook's X-Attest-Signature ("sha256=<hex>") and
 // required X-Attest-Timestamp (unix seconds) with constant-time comparison.
-func VerifyHMAC(secret string, body []byte, sigHeader, tsHeader string, now time.Time) error {
+// On success it returns the verified signed timestamp and canonical lowercase
+// hex MAC digest for replay deduplication.
+func VerifyHMAC(secret string, body []byte, sigHeader, tsHeader string, now time.Time) (time.Time, string, error) {
 	if secret == "" {
-		return errors.New("webhook secret is not configured")
+		return time.Time{}, "", errors.New("webhook secret is not configured")
 	}
 	tsStr := strings.TrimSpace(tsHeader)
 	if tsStr == "" {
-		return errors.New("missing X-Attest-Timestamp")
+		return time.Time{}, "", errors.New("missing X-Attest-Timestamp")
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
-		return errors.New("invalid X-Attest-Timestamp")
+		return time.Time{}, "", errors.New("invalid X-Attest-Timestamp")
 	}
-	if skew := math.Abs(now.Sub(time.Unix(ts, 0)).Seconds()); skew > maxSignatureSkew.Seconds() {
-		return errors.New("webhook timestamp outside allowed skew")
+	signedAt := time.Unix(ts, 0)
+	if skew := math.Abs(now.Sub(signedAt).Seconds()); skew > maxSignatureSkew.Seconds() {
+		return time.Time{}, "", errors.New("webhook timestamp outside allowed skew")
 	}
 	sigHex, ok := strings.CutPrefix(strings.TrimSpace(sigHeader), "sha256=")
 	if !ok {
-		return errors.New("missing or malformed X-Attest-Signature")
+		return time.Time{}, "", errors.New("missing or malformed X-Attest-Signature")
 	}
 	got, err := hex.DecodeString(sigHex)
 	if err != nil {
-		return errors.New("invalid hex in X-Attest-Signature")
+		return time.Time{}, "", errors.New("invalid hex in X-Attest-Signature")
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(tsStr))
@@ -49,10 +52,13 @@ func VerifyHMAC(secret string, body []byte, sigHeader, tsHeader string, now time
 	mac.Write(body)
 	want := mac.Sum(nil)
 	if !hmac.Equal(got, want) {
-		return errors.New("webhook signature mismatch")
+		return time.Time{}, "", errors.New("webhook signature mismatch")
 	}
-	return nil
+	return signedAt, hex.EncodeToString(want), nil
 }
+
+// MaxSignatureSkew returns the inclusive maximum clock skew accepted by VerifyHMAC.
+func MaxSignatureSkew() time.Duration { return maxSignatureSkew }
 
 // ParsedEvent is the normalized intermediate result produced by any adapter
 // before deciding whether to log in Shadow Mode or commit to perception.Fusion.

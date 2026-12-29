@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,28 +38,44 @@ func TestVerifyHMACAndReplaySkew(t *testing.T) {
 	body := []byte(`{"ok":true}`)
 	ts := strconv.FormatInt(now.Unix(), 10)
 	sig := sign("shh", ts, body)
-	if err := VerifyHMAC("shh", body, sig, ts, now); err != nil {
+	signedAt, macHex, err := VerifyHMAC("shh", body, sig, ts, now)
+	if err != nil {
 		t.Fatalf("expected valid HMAC, got %v", err)
 	}
-	if err := VerifyHMAC("wrong", body, sig, ts, now); err == nil {
+	if !signedAt.Equal(now) {
+		t.Fatalf("unexpected signedAt: %v", signedAt)
+	}
+	// Uppercase hex verifies to the exact same canonical MAC digest.
+	upperSig := "sha256=" + strings.ToUpper(strings.TrimPrefix(sig, "sha256="))
+	_, macHexUpper, err := VerifyHMAC("shh", body, upperSig, ts, now)
+	if err != nil || macHexUpper != macHex {
+		t.Fatalf("expected canonical MAC hex match for uppercase sig, got %q vs %q err=%v", macHexUpper, macHex, err)
+	}
+	if _, _, err := VerifyHMAC("wrong", body, sig, ts, now); err == nil {
 		t.Fatal("expected signature mismatch for wrong secret")
 	}
 	oldTS := strconv.FormatInt(now.Add(-10*time.Minute).Unix(), 10)
-	if err := VerifyHMAC("shh", body, sign("shh", oldTS, body), oldTS, now); err == nil {
+	if _, _, err := VerifyHMAC("shh", body, sign("shh", oldTS, body), oldTS, now); err == nil {
 		t.Fatal("expected skew error for stale timestamp")
 	}
-	if err := VerifyHMAC("shh", body, sign("shh", "", body), "", now); err == nil {
+	if _, _, err := VerifyHMAC("shh", body, sign("shh", "", body), "", now); err == nil {
 		t.Fatal("expected missing timestamp to be rejected")
 	}
-	cache := NewReplayCache(5 * time.Minute)
-	if dup := cache.Record("ig1:"+sig, now); dup {
+	// Future-dated delivery (+300s) remains retained through signedAt + 300s inclusive (+600s from receipt).
+	cache := NewReplayCache(MaxSignatureSkew())
+	future := now.Add(MaxSignatureSkew())
+	exp := future.Add(MaxSignatureSkew())
+	if dup := cache.RecordUntil("ig1:"+macHex, exp, now); dup {
 		t.Fatal("first delivery should not be marked duplicate")
 	}
-	if dup := cache.Record("ig1:"+sig, now.Add(30*time.Second)); !dup {
-		t.Fatal("replayed delivery within TTL must be rejected as duplicate")
+	if dup := cache.RecordUntil("ig1:"+macHex, exp, now.Add(MaxSignatureSkew())); !dup {
+		t.Fatal("replay at receipt + maxSkew must be rejected")
 	}
-	if dup := cache.Record("ig1:"+sig, now.Add(6*time.Minute)); dup {
-		t.Fatal("delivery after TTL should be accepted again")
+	if dup := cache.RecordUntil("ig1:"+macHex, exp, exp); !dup {
+		t.Fatal("replay at signedAt + maxSkew (inclusive boundary) must be rejected")
+	}
+	if dup := cache.RecordUntil("ig1:"+macHex, exp, exp.Add(time.Second)); dup {
+		t.Fatal("entry past signedAt + maxSkew should be evicted")
 	}
 }
 
