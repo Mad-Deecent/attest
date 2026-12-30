@@ -203,7 +203,9 @@ def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, 
     monkeypatch.setattr(blobs, "delete", _fail_delete)
     with pytest.raises(OSError, match="temp unlink error"):
         store.delete("del-1", blob_store=blobs)
-    assert store.get("del-1") is not None
+    # Pending-deletion identity is hidden from recognition/get() until deletion completes.
+    assert store.get("del-1") is None
+    assert all(fp.identity != "del-1" for fp in store.all())
     assert json.loads(store.path.read_text())["pendingDeletes"]
 
     # Restore delete(), inject delete_prefix() failure: still raises and retryable.
@@ -211,7 +213,7 @@ def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, 
     monkeypatch.setattr(blobs, "delete_prefix", _fail_prefix)
     with pytest.raises(OSError, match="temp rmdir error"):
         store.delete("del-1", blob_store=blobs)
-    assert store.get("del-1") is not None
+    assert "del-1" in json.loads(store.path.read_text())["deleting"]
 
     # Restore delete_prefix(): retry succeeds and clears pending cleanup.
     monkeypatch.setattr(blobs, "delete_prefix", orig_prefix)
@@ -281,10 +283,10 @@ def test_merge_zero_copy_crash_boundaries_delete_drain_and_reserved_ids(tmp_path
 
     assert reopened2.merge("src-m", "tgt-orig", blob_store=fresh_blobs) == (src_ref, 1)
     assert fresh_blobs.get(f"tgt-orig/{tgt_ref}.jpg") is None
-    # Transferred immutable crop remains readable via target's ref.
-    tgt_refs = reopened2.list_refs("tgt-orig") or []
-    assert len(tgt_refs) == 1 and tgt_refs[0].ref_id == src_ref
-    assert fresh_blobs.get(tgt_refs[0].blob_key) is not None
+    # Transferred immutable crop remains intact while tgt-orig is pending deletion, and
+    # list_refs hides tgt-orig until deletion completes.
+    assert reopened2.list_refs("tgt-orig") is None
+    assert fresh_blobs.get(f"src-m/{src_ref}.jpg") is not None
 
     # Boundary 3: Lost success response AFTER cleanup finished -> idempotent replay & conflict rejection.
     reopened3 = Store(tmp_path)
@@ -292,9 +294,9 @@ def test_merge_zero_copy_crash_boundaries_delete_drain_and_reserved_ids(tmp_path
     with pytest.raises(ValueError, match="already merged into a different target"):
         reopened3.merge("src-m", "tgt-other", blob_store=fresh_blobs)
 
-    # Deleting target removes its transferred immutable crop too.
+    # Completing delete(tgt-orig) removes its transferred immutable crop too.
     assert reopened3.delete("tgt-orig", blob_store=fresh_blobs) is True
-    assert fresh_blobs.get(tgt_refs[0].blob_key) is None
+    assert fresh_blobs.get(f"src-m/{src_ref}.jpg") is None
 
 
 def test_evicted_transferred_crop_target_cleanup_and_no_resurrection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -446,19 +448,20 @@ def test_tmp_unlink_permission_error_owner_authority_and_deleting_marker(tmp_pat
     orig_delete = blobs.delete
 
     # 1. PermissionError when unlinking .faceprints-*.tmp during delete() MUST propagate.
+    import os as _os
     store.put("P", v1, "m")
     stuck_tmp = tmp_path / ".faceprints-stuck.tmp"
     stuck_tmp.write_text('{"embedding":[1,0]}')
-    orig_unlink = Path.unlink
-    def _deny_stuck(self: Path, missing_ok: bool = False) -> None:
-        if self == stuck_tmp:
+    orig_unlink = _os.unlink
+    def _deny_stuck(path: Any) -> None:
+        if Path(path) == stuck_tmp:
             raise PermissionError("denied")
-        orig_unlink(self, missing_ok=missing_ok)
-    monkeypatch.setattr(Path, "unlink", _deny_stuck)
+        orig_unlink(path)
+    monkeypatch.setattr(_os, "unlink", _deny_stuck)
     with pytest.raises(PermissionError, match="denied"):
         store.delete("P", blob_store=blobs)
     assert stuck_tmp.exists()
-    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    monkeypatch.setattr(_os, "unlink", orig_unlink)
     assert Store(tmp_path).delete("P", blob_store=blobs) is True
     assert not stuck_tmp.exists()
 
@@ -491,6 +494,55 @@ def test_tmp_unlink_permission_error_owner_authority_and_deleting_marker(tmp_pat
         Store(tmp_path).merge("YY", "ZZ", blob_store=blobs)
     assert Store(tmp_path).delete("YY", blob_store=blobs) is True
     assert "YY" not in json.loads(store.path.read_text())["deleting"]
+
+    # 4. Inaccessible directories during cleanup_tmp / scandir raise instead of silently skipping.
+    import os as _os
+    store.put("ENUM", v1, "m")
+    orig_scandir = _os.scandir
+    monkeypatch.setattr(_os, "scandir", lambda path: (_ for _ in ()).throw(PermissionError("scandir denied")))
+    with pytest.raises(PermissionError, match="scandir denied"):
+        store.delete("ENUM", blob_store=blobs)
+    monkeypatch.setattr(_os, "scandir", orig_scandir)
+    assert Store(tmp_path).delete("ENUM", blob_store=blobs) is True
+
+    # Inaccessible blob subdirectory raises during cleanup_tmp (using os.walk onerror).
+    sub = blobs.base_dir / "SUB"
+    sub.mkdir(parents=True, exist_ok=True)
+    tmp_crop = sub / ".crop-hidden.tmp"
+    tmp_crop.write_bytes(b"secret")
+    orig_walk = _os.walk
+    def _deny_walk(top: Any, **kwargs: Any) -> Any:
+        err = PermissionError("walk denied")
+        if "onerror" in kwargs and kwargs["onerror"] is not None:
+            kwargs["onerror"](err)
+        return iter(())
+    monkeypatch.setattr(_os, "walk", _deny_walk)
+    with pytest.raises(PermissionError, match="walk denied"):
+        blobs.cleanup_tmp()
+    monkeypatch.setattr(_os, "walk", orig_walk)
+    assert blobs.cleanup_tmp() >= 1 and not tmp_crop.exists()
+
+    # 5. Deleting an identity with stored crops without blob_store raises ValueError.
+    store.add_sample("NOBLOB", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    with pytest.raises(ValueError, match="blob_store is required"):
+        store.delete("NOBLOB")
+    assert Store(tmp_path).delete("NOBLOB", blob_store=blobs) is True
+
+    # 6. Pending deletion excludes identity from all() and rejects put()/add_sample().
+    store.add_sample("ACT", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    orig_prefix = blobs.delete_prefix
+    monkeypatch.setattr(blobs, "delete_prefix", lambda p: (_ for _ in ()).throw(OSError("prefix stuck")))
+    with pytest.raises(OSError, match="prefix stuck"):
+        store.delete("ACT", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete_prefix", orig_prefix)
+    reopened = Store(tmp_path)
+    assert all(fp.identity != "ACT" for fp in reopened.all())
+    assert reopened.get("ACT") is None
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        reopened.put("ACT", v1, "m")
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        reopened.add_sample("ACT", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    assert reopened.delete("ACT", blob_store=blobs) is True
 
 
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:

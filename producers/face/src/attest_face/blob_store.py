@@ -112,17 +112,24 @@ class LocalDiskBlobStore:
     def cleanup_tmp(self) -> int:
         """Remove abandoned ``.crop-*.tmp`` files left by crashed writes.
 
-        Callers hold the store's exclusive cross-process file lock so no live
-        writer's temp file can be removed.
+        Uses ``os.walk(..., onerror=...)`` so inaccessible subdirectories raise
+        instead of being silently skipped by ``Path.rglob``. Callers hold the
+        store's exclusive cross-process file lock so no live writer's temp file
+        can be removed.
         """
         if not self.base_dir.exists():
             return 0
+
+        def _raise_err(exc: OSError) -> None:
+            raise exc
+
         removed = 0
         with self._lock:
-            for p in self.base_dir.rglob(".crop-*.tmp"):
-                if p.is_file():
-                    p.unlink()
-                    removed += 1
+            for root, _dirs, files in os.walk(self.base_dir, onerror=_raise_err):
+                for fname in files:
+                    if fname.startswith(".crop-") and fname.endswith(".tmp"):
+                        (Path(root) / fname).unlink()
+                        removed += 1
         return removed
 
 

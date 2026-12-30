@@ -203,21 +203,33 @@ class Store:
     def _cleanup_tmp_files(self, blob_store: BlobStore | None = None, *, strict: bool = False) -> None:
         """Remove abandoned ``.faceprints-*.tmp`` (and ``.crop-*.tmp``) files.
 
-        Must be called while holding ``self._lock`` and ``self._file_lock()``.
-        When ``strict`` is true (during ``delete``), unlink errors propagate.
+        Uses ``os.scandir`` (not ``Path.glob``) so directory enumeration errors
+        propagate when ``strict`` is true. Must be called while holding
+        ``self._lock`` and ``self._file_lock()``.
         """
         if self.dir.exists():
-            for p in self.dir.glob(".faceprints-*.tmp"):
-                if p.is_file():
+            try:
+                with os.scandir(self.dir) as it:
+                    entries = list(it)
+            except OSError:
+                if strict:
+                    raise
+                entries = []
+            for entry in entries:
+                if entry.name.startswith(".faceprints-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
                     try:
-                        p.unlink()
+                        os.unlink(entry.path)
                     except OSError:
                         if strict:
                             raise
         if blob_store is not None:
             cleanup = getattr(blob_store, "cleanup_tmp", None)
             if callable(cleanup):
-                cleanup()
+                try:
+                    cleanup()
+                except OSError:
+                    if strict:
+                        raise
 
     def _write(self, data: dict[str, Any]) -> None:
         self._ensure_dir()
@@ -320,6 +332,8 @@ class Store:
             prints, meta = self._split(self._read())
             if identity in meta["merges"]:
                 raise ValueError(f"identity {identity!r} was already merged and cannot be written")
+            if self._has_pending_delete(meta, identity):
+                raise ValueError(f"identity {identity!r} has an unfinished deletion and cannot be written")
             prev = prints.get(identity) or {}
             entry: dict[str, Any] = {
                 "embedding": [float(x) for x in vec],
@@ -372,6 +386,8 @@ class Store:
             prints, meta = self._split(self._read())
             if identity in meta["merges"]:
                 raise ValueError(f"identity {identity!r} was already merged and cannot be written")
+            if self._has_pending_delete(meta, identity):
+                raise ValueError(f"identity {identity!r} has an unfinished deletion and cannot be written")
             raw = prints.get(identity)
             if raw is None or raw.get("model") != model:
                 refs: list[CropRef] = []
@@ -601,7 +617,9 @@ class Store:
         if not identity or identity in _RESERVED_IDS:
             return None
         with self._lock, self._file_lock():
-            prints, _ = self._split(self._read())
+            prints, meta = self._split(self._read())
+            if self._has_pending_delete(meta, identity):
+                return None
             v = prints.get(identity)
         if v is None:
             return None
@@ -645,6 +663,8 @@ class Store:
             has_pending = (identity in deleting) or any(_is_mine(p) for p in meta["pendingDeletes"])
             if raw is None and not has_pending:
                 return False
+            if blob_store is None and (raw_keys or has_pending):
+                raise ValueError("blob_store is required to delete an identity with stored crops or pending cleanup")
 
             if blob_store is not None:
                 if identity not in deleting:
@@ -679,5 +699,9 @@ class Store:
 
     def all(self) -> list[Faceprint]:
         with self._lock, self._file_lock():
-            prints, _ = self._split(self._read())
-        return [_decode_print(i, v) for i, v in sorted(prints.items())]
+            prints, meta = self._split(self._read())
+        return [
+            _decode_print(i, v)
+            for i, v in sorted(prints.items())
+            if not self._has_pending_delete(meta, i)
+        ]
