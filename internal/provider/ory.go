@@ -251,6 +251,7 @@ func (a *oryAdmin) ensureClient(ctx context.Context, clientID string, public *ur
 			"scope":                      "openid profile email",
 			"redirect_uris":              []string{redirect},
 			"allowed_cors_origins":       []string{origin},
+			"skip_consent":               true,
 			"metadata":                   map[string]any{"managed_by": "attest"},
 		}
 		if _, err := a.send(ctx, http.MethodPost, "/admin/clients", payload, nil); err != nil {
@@ -292,6 +293,10 @@ func (a *oryAdmin) ensureClient(ctx context.Context, clientID string, public *ur
 	if scopeChanged {
 		existing["scope"] = strings.Join(scopes, " ")
 		notes = append(notes, "added openid/profile scopes")
+	}
+	if skip, _ := existing["skip_consent"].(bool); !skip {
+		existing["skip_consent"] = true
+		notes = append(notes, "enabled skip_consent for first-party sign-in")
 	}
 	if len(notes) == 0 {
 		return change, nil

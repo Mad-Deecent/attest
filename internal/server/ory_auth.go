@@ -70,11 +70,15 @@ func authStaticHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrigin string, v authView) {
-	formAction := "'self'"
-	if formActionOrigin != "" {
-		formAction += " " + formActionOrigin
+func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrigins []string, v authView) {
+	parts := []string{"'self'"}
+	for _, raw := range formActionOrigins {
+		origin := originOfURL(raw)
+		if origin != "" && !slices.Contains(parts, origin) {
+			parts = append(parts, origin)
+		}
 	}
+	formAction := strings.Join(parts, " ")
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -90,7 +94,7 @@ func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrig
 }
 
 func (s *Server) renderAuthError(w http.ResponseWriter, status int, msg string) {
-	s.writeAuthPage(w, status, "", authView{
+	s.writeAuthPage(w, status, nil, authView{
 		Screen: "error",
 		Title:  "Authentication error · attest",
 		Error:  msg,
@@ -140,11 +144,20 @@ func setAuthCookie(w http.ResponseWriter, l *live, name, value string, sameSite 
 }
 
 func originOfURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || strings.ContainsAny(u.Host, " \t\r\n;,") {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+func consentRedirectURI(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("redirect_uri")
 }
 
 func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +229,7 @@ func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
 			s.renderAuthError(w, http.StatusBadGateway, "Unable to load the sign-in form right now.")
 			return
 		}
-		s.writeAuthPage(w, http.StatusOK, originOfURL(l.oidc.cfg.KratosPublicURL), authView{
+		s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.KratosPublicURL, l.oidc.cfg.Issuer}, authView{
 			Screen:   "login",
 			Title:    "Sign in · attest",
 			Method:   flow.Method,
@@ -290,7 +303,8 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify identity permissions right now.")
 		return
 	}
-	if req.Skip {
+	firstParty := l.oidc != nil && l.oidc.cfg.ClientID != "" && req.Client.ClientID == l.oidc.cfg.ClientID
+	if req.Skip || firstParty {
 		redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
 			GrantScope:               req.RequestedScope,
 			GrantAccessTokenAudience: req.RequestedAccessTokenAudience,
@@ -311,7 +325,7 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		clientLabel = req.Client.ClientID
 	}
 	csrf := mintAuthCSRF(w, l, challenge)
-	s.writeAuthPage(w, http.StatusOK, "", authView{
+	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer, consentRedirectURI(req.RequestURL)}, authView{
 		Screen:      "consent",
 		Title:       "Authorize · attest",
 		ClientLabel: clientLabel,
@@ -451,7 +465,7 @@ func (s *Server) oryLogoutGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	csrf := mintAuthCSRF(w, l, challenge)
-	s.writeAuthPage(w, http.StatusOK, "", authView{
+	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer}, authView{
 		Screen:    "logout",
 		Title:     "Sign out · attest",
 		CSRF:      csrf,

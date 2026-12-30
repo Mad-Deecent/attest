@@ -26,10 +26,12 @@ type fakeOryAuth struct {
 	whoamiActive   bool
 	whoamiCalls    int
 	whoamiCookie   string
-	actionOrigin   string
-	consentSkip    bool
-	consentScope   []string
-	kratosErr      int
+	actionOrigin      string
+	consentSkip       bool
+	consentScope      []string
+	consentClientID   string
+	consentRequestURL string
+	kratosErr         int
 	redirectTo     string
 	hydraMutations int
 	deleteCalls    int
@@ -43,9 +45,11 @@ type fakeOryAuth struct {
 func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	t.Helper()
 	f := &fakeOryAuth{
-		loginSubject: "k-user-1",
-		consentScope: []string{"openid", "profile", "email"},
-		redirectTo:   "https://hydra.example.com/oauth2/auth?done=1",
+		loginSubject:      "k-user-1",
+		consentScope:      []string{"openid", "profile", "email"},
+		consentClientID:   "third-party-app",
+		consentRequestURL: "https://hydra.example.com/oauth2/auth?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+		redirectTo:        "https://hydra.example.com/oauth2/auth?done=1",
 	}
 
 	hMux := http.NewServeMux()
@@ -74,9 +78,10 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 			"challenge":                       r.URL.Query().Get("consent_challenge"),
 			"skip":                            f.consentSkip,
 			"subject":                         f.loginSubject,
+			"request_url":                     f.consentRequestURL,
 			"requested_scope":                 f.consentScope,
 			"requested_access_token_audience": []string{"attest"},
-			"client":                          map[string]any{"client_id": "attest-enroll", "client_name": "attest"},
+			"client":                          map[string]any{"client_id": f.consentClientID, "client_name": "attest"},
 		})
 	})
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/consent/accept", func(w http.ResponseWriter, r *http.Request) {
@@ -334,7 +339,7 @@ func TestOryAuthLoginFlowAndCookieIsolation(t *testing.T) {
 	}
 	csp := resp.Header.Get("Content-Security-Policy")
 	htmlBody := string(body)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(csp, "form-action 'self' "+f.kratosPub.URL) ||
+	if resp.StatusCode != http.StatusOK || !strings.Contains(csp, "form-action 'self' "+f.kratosPub.URL+" https://hydra.example.com") ||
 		!strings.Contains(htmlBody, f.kratosPub.URL+"/self-service/login?flow=flow-1") ||
 		!strings.Contains(htmlBody, `name="csrf_token" value="k-csrf" disabled`) ||
 		!strings.Contains(htmlBody, `name="totp_code" value="" autocomplete="one-time-code"`) {
@@ -401,6 +406,9 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	resp1.Body.Close()
 	if err != nil || resp1.StatusCode != http.StatusOK || !strings.Contains(string(body1), "maya@example.com") {
 		t.Fatalf("consent render failed: %d err=%v %s", resp1.StatusCode, err, body1)
+	}
+	if csp := resp1.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' https://hydra.example.com https://app.example.com") {
+		t.Fatalf("consent CSP missing hydra/redirect origins: %q", csp)
 	}
 	cookie1, rawCSRF1 := mustCSRFCookie(t, resp1, "cc-1")
 
@@ -520,6 +528,9 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	loResp.Body.Close()
 	if loResp.StatusCode != http.StatusOK {
 		t.Fatalf("logout render failed: %d", loResp.StatusCode)
+	}
+	if csp := loResp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' https://hydra.example.com") {
+		t.Fatalf("logout CSP missing hydra origin: %q", csp)
 	}
 	loCookie, loRaw := mustCSRFCookie(t, loResp, "lo-1")
 	loRespOther, err := client.Get(base + "/auth/logout?logout_challenge=lo-other")
@@ -651,6 +662,50 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	f.mu.Unlock()
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo || delSubj != "k-user-1" {
 		t.Fatalf("expected logout accept + Kratos session revocation, got %d loc=%q delSubj=%q", resp.StatusCode, resp.Header.Get("Location"), delSubj)
+	}
+}
+
+func TestOryAuthFirstPartyConsentAutoSkipped(t *testing.T) {
+	f := newFakeOryAuth(t)
+	f.consentClientID = "attest-enroll"
+	f.consentSkip = false
+	_, client, base := newOryAuthServer(t, f)
+
+	resp, err := client.Get(base + "/auth/consent?consent_challenge=cc-first-party")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	f.mu.Lock()
+	scopes := slices.Clone(f.lastScopes)
+	idTok, okID := f.lastAccept["id_token"].(map[string]any)
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo {
+		t.Fatalf("expected first-party consent to redirect without prompt, got %d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if !okID || !slices.Equal(scopes, []string{"openid", "profile", "email"}) {
+		t.Fatalf("expected all requested scopes granted, got %v (id_token ok=%v)", scopes, okID)
+	}
+	gotGroups, okG := idTok["groups"].([]any)
+	if !okG || len(gotGroups) != 2 || gotGroups[0] != "attest-admin" || gotGroups[1] != "resident" {
+		t.Fatalf("expected metadata_public.groups in id_token, got %v", idTok["groups"])
+	}
+
+	// Fails closed with 502 if Kratos Admin returns 500 during first-party auto-accept.
+	f.mu.Lock()
+	f.kratosErr = http.StatusInternalServerError
+	mutsBefore := f.hydraMutations
+	f.mu.Unlock()
+	respErr, err := client.Get(base + "/auth/consent?consent_challenge=cc-first-party-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respErr.Body.Close()
+	f.mu.Lock()
+	mutsAfter := f.hydraMutations
+	f.mu.Unlock()
+	if respErr.StatusCode != http.StatusBadGateway || mutsAfter != mutsBefore {
+		t.Fatalf("expected 502 with 0 hydra accepts on kratos 500, got %d muts=%d->%d", respErr.StatusCode, mutsBefore, mutsAfter)
 	}
 }
 

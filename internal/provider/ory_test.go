@@ -144,6 +144,9 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 		res.Changes[1].Object != "directory" || res.Changes[1].Action != "found" {
 		t.Fatalf("expected only client + directory changes when Kratos Admin is wired, got %+v", res.Changes)
 	}
+	if skip, _ := clients["attest-enroll"]["skip_consent"].(bool); !skip {
+		t.Fatalf("expected newly created client to set skip_consent=true, got %+v", clients["attest-enroll"])
+	}
 	// When Hydra Admin is used WITHOUT Kratos Admin, warn that the admin role must be granted manually.
 	reqNoKratos := req
 	reqNoKratos.KratosAdminURL = ""
@@ -199,6 +202,9 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 	}
 	if !strings.Contains(got["scope"].(string), "openid") || !strings.Contains(got["scope"].(string), "profile") || !strings.Contains(got["scope"].(string), "email") {
 		t.Fatalf("unexpected scopes: %v", got["scope"])
+	}
+	if skip, _ := got["skip_consent"].(bool); !skip {
+		t.Fatalf("expected additive update to enable skip_consent=true, got %+v", got)
 	}
 
 	// 4. Existing confidential client is rejected.

@@ -27,6 +27,7 @@ type HydraConsentRequest struct {
 	Challenge                    string         `json:"challenge"`
 	Skip                         bool           `json:"skip"`
 	Subject                      string         `json:"subject"`
+	RequestURL                   string         `json:"request_url"`
 	RequestedScope               []string       `json:"requested_scope"`
 	RequestedAccessTokenAudience []string       `json:"requested_access_token_audience"`
 	Client                       HydraClientRef `json:"client"`
