@@ -407,7 +407,7 @@ func (s *Server) consoleCallback(w http.ResponseWriter, r *http.Request, l *live
 		s.console.end(old.Value)
 	}
 	adminRole := l.oidc.cfg.Roles[KindAdmin]
-	if !slices.Contains(l.providerRoles(done.claims, done.tok.AccessToken), adminRole) {
+	if !slices.Contains(l.resolvedProviderRoles(r.Context(), done.idt.Subject, done.claims, done.tok.AccessToken), adminRole) {
 		http.SetCookie(w, &http.Cookie{Name: consoleCookie, Path: "/", MaxAge: -1, HttpOnly: true, Secure: l.secure(), SameSite: http.SameSiteLaxMode})
 		// From the front door, anyone who is not an administrator is
 		// signed in to their own enrollment instead.

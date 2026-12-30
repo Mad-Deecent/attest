@@ -225,7 +225,7 @@ function view(s) {
       <h1 tabindex="-1">Connect your identity provider</h1>
       <p class="lede">attest connects over OIDC only — never username and password. Pick how you want to configure your client and follow the steps below.</p>
       ${connected
-        ? html`<dl class="kv"><dt>Connected to</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer)}</dd><dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd></dl>
+        ? html`<dl class="kv"><dt>Connected to</dt><dd>${providerLabel(p)} at ${host(p.issuer)}</dd><dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>${p.kratosAdminUrl ? html`<dt>Directory</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}</dl>
           ${s.form.changes.length ? pf.changesView(s.form.changes, s.form.adminRole, 'What attest did') : ''}
           <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><span class="btns"><button class="btn quiet" type="button" data-reconnect>Connect again</button><button class="btn primary" type="button" data-next>Continue</button></span></div>`
         : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl })}
@@ -240,13 +240,14 @@ function view(s) {
     const who = known && granted
       ? html`<p class="consequence ok">Your account already has <code>${role}</code> assigned and is ready to sign in.</p>`
       : known
-        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${p.kind === 'keycloak' ? 'Keycloak' : 'your identity provider'}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : ''} before activating SSO.</p>`
-        : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
+        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${providerLabel(p)}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` via <code>metadata_public.groups</code>` : ''} before activating SSO.</p>`
+        : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` in Ory Kratos <code>metadata_public.groups</code>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
     body = html`<form data-step="4" novalidate>
       <h1 tabindex="-1">Review &amp; activate</h1>
       <p class="lede">Confirm your settings below. Activating SSO invalidates the one-time setup code printed in your logs and switches this console to sign-in through your identity provider.</p>
       <dl class="kv"><dt>Public address</dt><dd>${s.settings.publicUrl}</dd>
-        <dt>Identity provider</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer || '')}${realm ? html`, realm ${realm}` : ''}</dd>
+        <dt>Identity provider</dt><dd>${providerLabel(p)} at ${host(p.issuer || '')}${realm ? html`, realm ${realm}` : ''}</dd>
+        ${p.kratosAdminUrl ? html`<dt>Directory</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}
         <dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>
         <dt>Admin role required</dt><dd><code>${role}</code></dd></dl>
       ${who}
@@ -254,6 +255,13 @@ function view(s) {
       ${err}${foot('Activate SSO & finish')}</form>`;
   }
   return html`<div class="flow"><div class="flow-in">${head}${body}</div></div>`;
+}
+
+/** @param {any} p */
+function providerLabel(p) {
+  if (p?.kind === 'keycloak') return 'Keycloak';
+  if (p?.kind === 'ory') return 'Ory';
+  return 'Identity provider';
 }
 
 /** The realm a Keycloak issuer names. @param {any} p */

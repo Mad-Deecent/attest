@@ -1,6 +1,7 @@
 // Connecting an identity provider over OIDC: shared by first-run setup and
 // Connections. Walks the operator step-by-step through configuring Keycloak
-// based on the chosen OIDC connection type (zero username/password auth).
+// or Ory (Hydra + Kratos) based on the chosen OIDC connection mode (zero
+// username/password auth).
 
 import { html, raw, host } from '../lib/html.js';
 import { post, plain, sentence, ApiError } from '../lib/api.js';
@@ -8,8 +9,10 @@ import { mark, problem } from '../lib/ui.js';
 
 /**
  * @typedef {{ object: string, name: string, action: string, note?: string }} Change
- * @typedef {{ kind: 'keycloak'|'oidc', url: string, realm: string, auth: 'oidc'|'service',
- *   clientId: string, clientSecret: string, adminRealm: string, enrollClient: string, issuer: string, oidcClient: string,
+ * @typedef {{ kind: 'keycloak'|'ory'|'oidc', url: string, realm: string, auth: 'oidc'|'service',
+ *   clientId: string, clientSecret: string, adminRealm: string, enrollClient: string,
+ *   hydraAdminUrl: string, oryAdminToken: string, kratosAdminUrl: string, rolesClaim: string,
+ *   issuer: string, oidcClient: string,
  *   checkedSteps: Record<string, boolean>, busy: boolean, error: string, changes: Change[], adminRole: string, done: boolean }} FormState
  */
 
@@ -17,7 +20,9 @@ import { mark, problem } from '../lib/ui.js';
 export function blank(/** @type {any} */ current) {
   const st = /** @type {FormState} */ ({
     kind: 'keycloak', url: '', realm: '', auth: 'oidc', clientId: '', clientSecret: '',
-    adminRealm: '', enrollClient: '', issuer: '', oidcClient: '',
+    adminRealm: '', enrollClient: '',
+    hydraAdminUrl: '', oryAdminToken: '', kratosAdminUrl: '', rolesClaim: '',
+    issuer: '', oidcClient: '',
     checkedSteps: {}, busy: false, error: '', changes: [], adminRole: 'attest-admin', done: false,
   });
   if (current) {
@@ -26,6 +31,12 @@ export function blank(/** @type {any} */ current) {
       const m = /^(.*)\/realms\/([^/]+)\/?$/.exec(current.issuer || '');
       if (m) { st.url = m[1]; st.realm = decodeURIComponent(m[2]); }
       st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
+    } else if (current.kind === 'ory') {
+      st.kind = 'ory';
+      st.url = current.issuer || '';
+      st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
+      st.kratosAdminUrl = current.kratosAdminUrl || '';
+      st.rolesClaim = current.rolesClaim && current.rolesClaim !== 'groups' ? current.rolesClaim : '';
     } else if (current.kind === 'oidc' || current.kind === 'config') {
       st.kind = 'oidc';
       st.issuer = current.issuer || '';
@@ -38,14 +49,16 @@ export function blank(/** @type {any} */ current) {
 /** The issuer this form would connect, where it can tell. @param {FormState} st */
 export function issuerOf(st) {
   if (st.kind === 'oidc') return st.issuer.trim().replace(/\/+$/, '');
+  if (st.kind === 'ory') return st.url.trim().replace(/\/+$/, '');
   if (!st.url.trim() || !st.realm.trim()) return '';
   return `${st.url.trim().replace(/\/+$/, '')}/realms/${encodeURIComponent(st.realm.trim())}`;
 }
 
 /** Label for the submit button matching the active mode. @param {FormState} st */
 export function submitLabel(st) {
-  if (st.busy) return st.kind === 'keycloak' && st.auth === 'service' ? 'Provisioning…' : 'Verifying…';
+  if (st.busy) return (st.kind === 'keycloak' || st.kind === 'ory') && st.auth === 'service' ? 'Provisioning…' : 'Verifying…';
   if (st.kind === 'oidc') return 'Verify OIDC & Connect';
+  if (st.kind === 'ory') return st.auth === 'service' ? 'Provision & Connect Ory' : 'Verify OIDC & Connect';
   return st.auth === 'service' ? 'Provision & Connect Keycloak' : 'Verify OIDC & Connect';
 }
 
@@ -181,6 +194,58 @@ export function form(st, ctx) {
       ${st.auth === 'oidc' ? html`<p class="wiz-note mt-8">Guided mode verifies Keycloak’s OIDC discovery endpoint only — attest can’t inspect your client before first sign-in. Complete all 4 steps below before signing in.</p>${kcGuidedSteps}` : kcServiceSteps}
     </div>`;
 
+  const hydraAdmin = st.hydraAdminUrl.trim().replace(/\/+$/, '') || 'http://ory-hydra-admin:4445';
+  const hydraCmd = `hydra create oauth2-client --endpoint ${hydraAdmin} --id ${enrollClient} --name "attest enrollment" --token-endpoint-auth-method none --grant-type authorization_code --response-type code --scope "openid profile email" --redirect-uri ${redirectUri} --allowed-cors-origin ${origin}`;
+
+  const oryGuidedSteps = html`<ol class="wiz-list">
+    ${wizStep(st, 'ory-oidc-1', 1, 'Create the public OAuth2 client in Ory Hydra', html`
+      <p class="wiz-note">Create a public Authorization Code client with PKCE (no client secret) using the Hydra CLI or Admin API.</p>
+      <div class="wiz-kv">
+        <span>Client ID</span>
+        <div>${field('', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}</div>
+      </div>
+      <div class="wiz-kv"><span>Client ID value</span>${copyChip(enrollClient, 'client')}</div>
+      <div class="wiz-kv"><span>Redirect URI</span>${copyChip(redirectUri)}</div>
+      <div class="wiz-kv"><span>CORS origin</span>${copyChip(origin)}</div>
+      <div class="wiz-kv"><span>CLI snippet</span><span class="copy-chip"><code data-live="hydra-cmd" data-origin="${origin}">${hydraCmd}</code><button type="button" class="copy-btn" data-copy="${hydraCmd}" aria-label="Copy ${hydraCmd}">Copy</button></span></div>
+    `)}
+    ${wizStep(st, 'ory-oidc-2', 2, 'Grant admin group via Kratos metadata_public.groups', html`
+      <p class="wiz-note">Assign <code>${st.adminRole}</code> (and optionally <code>attest-producer</code>, <code>attest-agent</code>) inside each identity’s admin-managed <code>metadata_public.groups</code> array in Ory Kratos — never in self-editable <code>traits</code>.</p>
+      <div class="wiz-kv"><span>Admin group</span>${copyChip(st.adminRole)}</div>
+    `)}
+  </ol>`;
+
+  const oryServiceSteps = html`<ol class="wiz-list">
+    ${wizStep(st, 'ory-svc-1', 1, 'Point attest to the Hydra Admin API', html`
+      <p class="wiz-note">attest calls the Hydra Admin API once to ensure the public PKCE client (${copyChip(enrollClient, 'client')}) exists with your redirect URI and CORS origin. Existing entries are preserved.</p>
+      <div class="fields-2">${field('Hydra Admin API URL', 'hydraAdminUrl', st.hydraAdminUrl, { type: 'url', placeholder: 'http://ory-hydra-admin:4445', autocomplete: 'off', spellcheck: 'false', required: '' })}
+      ${field('Sign-in client ID', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}</div>
+      ${field('One-time bearer token (optional)', 'oryAdminToken', st.oryAdminToken, { type: 'password', autocomplete: 'off', 'data-hint': 'Only needed if your Hydra Admin API requires Bearer auth; discarded immediately after connecting' })}
+    `)}
+    ${wizStep(st, 'ory-svc-2', 2, 'Assign admin group in Kratos', html`
+      <p class="wiz-note">After connecting, add ${copyChip(st.adminRole)} to your own identity’s <code>metadata_public.groups</code> in Ory Kratos (or emit it in Hydra’s <code>groups</code> claim).</p>
+    `)}
+  </ol>`;
+
+  const ory = html`
+    <div class="fields-2">${field('Hydra public URL (issuer)', 'url', st.url, { type: 'url', placeholder: 'https://hydra.example.com', autocomplete: 'off', spellcheck: 'false', required: '' })}
+    ${field('Kratos Admin API URL (optional)', 'kratosAdminUrl', st.kratosAdminUrl, { type: 'url', placeholder: 'http://ory-kratos-admin:80', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Enables directory verification and metadata_public.groups RBAC sync' })}</div>
+    <div class="wiz-issuer" aria-live="polite"><span class="kicker">OIDC discovery</span><code data-live="issuer">${issuer ? `${issuer}/.well-known/openid-configuration` : 'Enter Hydra public URL above'}</code></div>
+    <ul class="choice tight" aria-label="Ory connection mode">
+      <li><label><input type="radio" name="idp-auth" data-auth="oidc" ${st.auth === 'oidc' ? raw('checked') : ''}>Guided OIDC client · PKCE <span class="pill ok">Recommended</span><span class="sub">Walk through creating the public Hydra client — zero admin tokens shared</span></label></li>
+      <li><label><input type="radio" name="idp-auth" data-auth="service" ${st.auth === 'service' ? raw('checked') : ''}>Automated Hydra Admin API<span class="sub">Create or update the public client automatically via Hydra Admin</span></label></li>
+    </ul>
+    <details class="more"><summary>More options</summary>
+      ${field('Roles claim path', 'rolesClaim', st.rolesClaim, { placeholder: 'groups', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Defaults to groups; falls back to Kratos metadata_public.groups when configured' })}
+    </details>
+    <div class="wiz">
+      <div class="wiz-head">
+        <h3>${st.auth === 'oidc' ? 'Ory Hydra PKCE client walkthrough' : 'Ory Hydra Admin API walkthrough'}</h3>
+        <span class="pill live">OIDC only</span>
+      </div>
+      ${st.auth === 'oidc' ? html`<p class="wiz-note mt-8">Guided mode verifies Hydra’s OIDC discovery endpoint (and Kratos Admin if set). Complete the steps below before signing in.</p>${oryGuidedSteps}` : oryServiceSteps}
+    </div>`;
+
   const manual = html`
     <div class="wiz">
       <div class="wiz-head"><h3>Generic OIDC setup checklist</h3><span class="pill live">OIDC only</span></div>
@@ -204,12 +269,12 @@ export function form(st, ctx) {
   return html`<fieldset class="bare" ${st.busy ? raw('disabled') : ''}>
     <legend class="sr">Identity provider</legend>
     <ul class="choice">
-      ${option('keycloak', 'Keycloak', st.url ? host(st.url) : 'Step-by-step OIDC wizard')}
+      ${option('keycloak', 'Keycloak', st.kind === 'keycloak' && st.url ? host(st.url) : 'Step-by-step OIDC wizard')}
+      ${option('ory', 'Ory', st.kind === 'ory' && st.url ? host(st.url) : 'Hydra OIDC + Kratos groups')}
       ${option('oidc', 'Another OIDC provider', 'Manual issuer & PKCE client')}
       ${option('auth0', 'Auth0', 'Not yet available', false)}
-      ${option('ory', 'Ory', 'Milestone 2 — coming soon', false)}
     </ul>
-    ${st.kind === 'keycloak' ? kc : manual}
+    ${st.kind === 'keycloak' ? kc : st.kind === 'ory' ? ory : manual}
   </fieldset>
   ${st.error ? problem(st.error) : ''}
   ${st.changes.length ? changesView(st.changes, st.adminRole, st.error ? 'Done before it stopped' : 'What attest did') : ''}`;
@@ -268,12 +333,13 @@ export function input(st, e) {
   if (t.dataset.kind) {
     st.kind = /** @type {any} */ (t.dataset.kind);
     if (st.kind !== 'keycloak') st.clientSecret = '';
+    if (st.kind !== 'ory') st.oryAdminToken = '';
     st.error = '';
     return true;
   }
   if (t.dataset.auth) {
     st.auth = /** @type {any} */ (t.dataset.auth);
-    if (st.auth !== 'service') st.clientSecret = '';
+    if (st.auth !== 'service') { st.clientSecret = ''; st.oryAdminToken = ''; }
     st.error = '';
     return true;
   }
@@ -284,7 +350,9 @@ export function input(st, e) {
   const issuerEl = scope.querySelector('[data-live="issuer"]');
   if (issuerEl) {
     const iss = issuerOf(st);
-    issuerEl.textContent = iss ? `${iss}/.well-known/openid-configuration` : 'Enter Keycloak address and realm above';
+    issuerEl.textContent = iss
+      ? `${iss}/.well-known/openid-configuration`
+      : st.kind === 'ory' ? 'Enter Hydra public URL above' : 'Enter Keycloak address and realm above';
   }
   const realmEl = scope.querySelector('[data-live="realm"]');
   if (realmEl) realmEl.textContent = st.realm.trim() || '<your-realm>';
@@ -300,6 +368,21 @@ export function input(st, e) {
       }
     }
   }
+  if (st.kind === 'ory' && (key === 'enrollClient' || key === 'hydraAdminUrl')) {
+    const cmdEl = scope.querySelector('[data-live="hydra-cmd"]');
+    if (cmdEl) {
+      const origin = originOf(cmdEl.getAttribute('data-origin') || scope.ownerDocument?.location?.origin || '');
+      const val = st.enrollClient.trim() || 'attest-enroll';
+      const ep = st.hydraAdminUrl.trim().replace(/\/+$/, '') || 'http://ory-hydra-admin:4445';
+      const cmd = `hydra create oauth2-client --endpoint ${ep} --id ${val} --name "attest enrollment" --token-endpoint-auth-method none --grant-type authorization_code --response-type code --scope "openid profile email" --redirect-uri ${origin}/enroll/callback --allowed-cors-origin ${origin}`;
+      cmdEl.textContent = cmd;
+      const btn = cmdEl.closest('.copy-chip')?.querySelector('[data-copy]');
+      if (btn) {
+        btn.setAttribute('data-copy', cmd);
+        btn.setAttribute('aria-label', `Copy ${cmd}`);
+      }
+    }
+  }
   return false;
 }
 
@@ -307,6 +390,12 @@ export function input(st, e) {
 export function missing(st) {
   if (st.kind === 'oidc') {
     if (!/^https?:\/\/[^/]/.test(st.issuer.trim())) return 'Enter the issuer address, starting with https://.';
+    return '';
+  }
+  if (st.kind === 'ory') {
+    if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Ory Hydra’s public URL, starting with https://.';
+    if (st.kratosAdminUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosAdminUrl.trim())) return 'Kratos Admin API URL must start with http:// or https://.';
+    if (st.auth === 'service' && !/^https?:\/\/[^/]/.test(st.hydraAdminUrl.trim())) return 'Enter the Hydra Admin API URL, or switch to Guided OIDC client.';
     return '';
   }
   if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Keycloak’s address, starting with https://.';
@@ -318,29 +407,39 @@ export function missing(st) {
 }
 
 /**
- * Connects over OIDC. In service-client mode, the secret is cleared from memory
- * immediately after the single provisioning call.
+ * Connects over OIDC. In automated mode, one-time credentials are cleared
+ * from memory immediately after the provisioning call.
  * @param {FormState} st
  * @returns {Promise<any>} the connected provider view
  */
 export async function connect(st) {
   const body = st.kind === 'oidc'
     ? { kind: 'oidc', issuer: st.issuer.trim(), clientId: st.oidcClient.trim() || undefined }
-    : st.auth === 'oidc'
+    : st.kind === 'ory'
       ? {
-        kind: 'keycloak',
+        kind: 'ory',
         url: st.url.trim().replace(/\/+$/, ''),
-        realm: st.realm.trim(),
         clientId: st.enrollClient.trim() || undefined,
+        adminUrl: st.auth === 'service' ? st.hydraAdminUrl.trim().replace(/\/+$/, '') || undefined : undefined,
+        kratosAdminUrl: st.kratosAdminUrl.trim().replace(/\/+$/, '') || undefined,
+        rolesClaim: st.rolesClaim.trim() || undefined,
+        credential: st.auth === 'service' && st.oryAdminToken ? { token: st.oryAdminToken } : {},
       }
-      : {
-        kind: 'keycloak',
-        url: st.url.trim().replace(/\/+$/, ''),
-        realm: st.realm.trim(),
-        adminRealm: st.adminRealm.trim() || undefined,
-        clientId: st.enrollClient.trim() || undefined,
-        credential: { clientId: st.clientId.trim(), clientSecret: st.clientSecret },
-      };
+      : st.auth === 'oidc'
+        ? {
+          kind: 'keycloak',
+          url: st.url.trim().replace(/\/+$/, ''),
+          realm: st.realm.trim(),
+          clientId: st.enrollClient.trim() || undefined,
+        }
+        : {
+          kind: 'keycloak',
+          url: st.url.trim().replace(/\/+$/, ''),
+          realm: st.realm.trim(),
+          adminRealm: st.adminRealm.trim() || undefined,
+          clientId: st.enrollClient.trim() || undefined,
+          credential: { clientId: st.clientId.trim(), clientSecret: st.clientSecret },
+        };
   st.busy = true; st.error = ''; st.changes = [];
   try {
     const res = await post('/v1/settings/provider', body);
@@ -353,8 +452,9 @@ export async function connect(st) {
     st.changes = (e instanceof ApiError && e.body?.changes) || [];
     throw e;
   } finally {
-    // Discard the one-time service client secret whether provisioning succeeded or failed.
+    // Discard one-time credentials whether provisioning succeeded or failed.
     st.clientSecret = '';
+    st.oryAdminToken = '';
     st.busy = false;
   }
 }
@@ -363,19 +463,29 @@ export async function connect(st) {
 function connectError(e, st) {
   if (!(e instanceof ApiError) || !e.body?.error) return plain(e);
   const msg = String(e.body.error).replace(/^invalid request: /, '');
-  const where = st.kind === 'keycloak' ? host(st.url) : host(st.issuer);
+  const where = (st.kind === 'keycloak' || st.kind === 'ory') ? host(st.url) : host(st.issuer);
   if (e.status === 501) return 'attest can’t connect this provider automatically yet. Choose “Another OIDC provider” and follow the checklist.';
-  if (/username\/password grants are not supported/.test(msg)) return 'Password sign-in is disabled. Use Guided OIDC client (recommended) or an OAuth2 service client.';
+  if (/username\/password grants are not supported/.test(msg)) return 'Password sign-in is disabled. Use Guided OIDC client (recommended) or an automated admin connection.';
+  if (/ory hydra admin refused/.test(msg)) {
+    const why = /\(\d+: (.*)\)/.exec(msg)?.[1];
+    return `Ory Hydra Admin refused the request${why ? ` (${why})` : ''}. Check the Admin API URL and bearer token.`;
+  }
+  if (/ory kratos admin/.test(msg)) {
+    return sentence(msg.replace(/ory kratos admin/i, 'Ory Kratos Admin API'));
+  }
   if (/refused the admin credential/.test(msg)) {
     const why = /\(\d+: (.*)\)/.exec(msg)?.[1];
     return `Keycloak didn’t accept that service client ID and secret${why ? ` (${why})` : ''}. Verify client_credentials is enabled and the client is in the right realm.`;
   }
-  if (/^discovery at .*: (status 404|not an OIDC)/.test(msg)) return `${where} answered, but not as ${st.kind === 'keycloak' ? 'a Keycloak realm' : 'an identity provider'}. Check the address${st.kind === 'keycloak' ? ' and the realm name' : ''}.`;
+  if (/^discovery at .*: (status 404|not an OIDC)/.test(msg)) {
+    const what = st.kind === 'keycloak' ? 'a Keycloak realm' : st.kind === 'ory' ? 'an Ory Hydra issuer' : 'an identity provider';
+    return `${where} answered, but not as ${what}. Check the address${st.kind === 'keycloak' ? ' and the realm name' : ''}.`;
+  }
   if (/^discovery at |unreachable/.test(msg)) return `attest couldn’t reach ${where}. Check the address, and that attest’s server can reach it.`;
   if (/may not .* realm-admin/.test(msg)) return 'That service client may not change this realm. Assign realm-management → realm-admin under Service accounts roles.';
   if (/answered with a redirect/.test(msg)) return `${where} answered with a redirect, which attest doesn’t follow. Check the address (usually https://).`;
   if (/public URL must be set/.test(msg)) return 'Set attest’s public address first.';
-  if (/already exists and is confidential/.test(msg)) return 'A client with that name already exists and is confidential. Choose another Sign-in client ID (or set Client authentication to OFF).';
+  if (/already exists and is confidential/.test(msg)) return 'A client with that name already exists and is confidential. Choose another Sign-in client ID (or make it a public client).';
   return sentence(msg);
 }
 
@@ -392,6 +502,8 @@ export function changesView(changes, adminRole, title) {
       out = ['ok', c.action === 'created' ? `Created the sign-in client ${c.name}`
         : c.action === 'updated' ? `Updated the sign-in client ${c.name}: ${(c.note || '').replace(/redirect URI/g, 'return address')}`
           : `The sign-in client ${c.name} was already set up`];
+    } else if (c.object === 'directory') {
+      out = ['ok', `Verified Ory Kratos Admin API at ${c.name}${c.note ? ` (${c.note.replace(/^verified Ory Kratos Admin API\s*/, '')})` : ''}`];
     } else if (c.object === 'role grant') {
       out = c.action === 'created' ? ['ok', `Gave ${c.name} to your account`]
         : c.action === 'found' ? ['ok', `Your account already has ${c.name}`]
@@ -405,8 +517,9 @@ export function changesView(changes, adminRole, title) {
 /** @param {Change} c @param {string} role */
 function grantSkipped(c, role) {
   const note = c.note || '';
+  if (/^ory:/i.test(note)) return `Next step: add ${role} to your own identity’s metadata_public.groups in Ory Kratos (or your Hydra consent groups claim).`;
   if (/service client/.test(note)) return `Next step: assign ${role} to your own account in Keycloak (service clients have no user account).`;
-  return `Assign ${role} to your own account in Keycloak.`;
+  return `Assign ${role} to your own account in your identity provider.`;
 }
 
 /** Whether connecting automatically assigned an administrator. @param {Change[]} changes */

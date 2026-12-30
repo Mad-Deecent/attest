@@ -1,0 +1,302 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+const (
+	maxKratosSmallBody = 1 << 20 // 1 MiB
+	maxKratosPageBody  = 4 << 20 // 4 MiB
+)
+
+func decodeStrictJSON(r io.Reader, limit int64, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response exceeded %d bytes", limit)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON document")
+	}
+	return nil
+}
+
+// ErrNotFound is returned by KratosAdmin.GetIdentity when the identity does not exist.
+var ErrNotFound = errors.New("not found")
+
+// KratosIdentity is the slice of an Ory Kratos identity attest consumes.
+// Groups are read strictly from admin-managed metadata_public.groups, never
+// from self-editable traits.
+type KratosIdentity struct {
+	ID          string
+	DisplayName string
+	Email       string
+	Groups      []string
+}
+
+// KratosAdmin is a read-only client for the Ory Kratos Admin API.
+type KratosAdmin struct {
+	BaseURL string
+	Client  *http.Client
+}
+
+func (k KratosAdmin) httpClient() (*url.URL, string, *http.Client, error) {
+	u, base, err := parseBaseURL(k.BaseURL, "kratosAdminUrl")
+	if err != nil {
+		return nil, "", nil, err
+	}
+	c := k.Client
+	if c == nil {
+		c = Client
+	}
+	return u, base, noRedirects(c), nil
+}
+
+// Verify checks that the Kratos Admin API answers GET /admin/identities?page_size=1
+// with HTTP 200 and a JSON array.
+func (k KratosAdmin) Verify(ctx context.Context) error {
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/admin/identities?page_size=1", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+	}
+	defer resp.Body.Close()
+	if redirected(resp.StatusCode) {
+		return fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow; check the URL", baseURL.Host, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, resp.StatusCode)
+	}
+	var list []json.RawMessage
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &list); err != nil || list == nil {
+		return fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
+	}
+	return nil
+}
+
+// GetIdentity fetches a single identity from GET /admin/identities/{id}.
+func (k KratosAdmin) GetIdentity(ctx context.Context, id string) (KratosIdentity, error) {
+	if strings.TrimSpace(id) == "" {
+		return KratosIdentity{}, inputf("kratos identity id is required")
+	}
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return KratosIdentity{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/admin/identities/"+url.PathEscape(id), nil)
+	if err != nil {
+		return KratosIdentity{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+	}
+	defer resp.Body.Close()
+	if redirected(resp.StatusCode) {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return KratosIdentity{}, ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, resp.StatusCode)
+	}
+	var raw rawKratosIdentity
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &raw); err != nil {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
+	}
+	if raw.ID == "" {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity missing id", baseURL.Host)
+	}
+	if raw.ID != id {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity id mismatch", baseURL.Host)
+	}
+	return parseKratosIdentity(raw), nil
+}
+
+// ListIdentities pages through GET /admin/identities?page_size=100, following
+// same-origin Link rel="next" headers up to maxPages (default 20).
+func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]KratosIdentity, error) {
+	if maxPages <= 0 {
+		maxPages = 20
+	}
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return nil, err
+	}
+	nextURL := base + "/admin/identities?page_size=100"
+	seen := map[string]bool{}
+	visitedPages := map[string]bool{}
+	var out []KratosIdentity
+
+	for page := 0; page < maxPages && nextURL != ""; page++ {
+		if visitedPages[nextURL] {
+			return nil, fmt.Errorf("ory kratos admin at %s: pagination cycle detected", baseURL.Host)
+		}
+		visitedPages[nextURL] = true
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxKratosPageBody+1))
+		linkHeader := resp.Header.Get("Link")
+		status := resp.StatusCode
+		resp.Body.Close()
+
+		if redirected(status) {
+			return nil, fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, status)
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, status)
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("ory kratos admin at %s: read reply: %w", baseURL.Host, readErr)
+		}
+		if int64(len(body)) > maxKratosPageBody {
+			return nil, fmt.Errorf("ory kratos admin at %s: page response exceeded limit", baseURL.Host)
+		}
+		var raws []rawKratosIdentity
+		dec := json.NewDecoder(bytes.NewReader(body))
+		if err := dec.Decode(&raws); err != nil || raws == nil {
+			return nil, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("ory kratos admin at %s: unexpected trailing data", baseURL.Host)
+		}
+		for _, raw := range raws {
+			if raw.ID == "" || seen[raw.ID] {
+				continue
+			}
+			seen[raw.ID] = true
+			out = append(out, parseKratosIdentity(raw))
+		}
+		nextURL = nextKratosLink(baseURL, req.URL, linkHeader)
+	}
+	if nextURL != "" {
+		return nil, fmt.Errorf("ory kratos admin at %s: directory exceeded %d pages; refusing partial sync", baseURL.Host, maxPages)
+	}
+	return out, nil
+}
+
+type rawKratosIdentity struct {
+	ID             string         `json:"id"`
+	Traits         map[string]any `json:"traits"`
+	MetadataPublic map[string]any `json:"metadata_public"`
+}
+
+func parseKratosIdentity(raw rawKratosIdentity) KratosIdentity {
+	out := KratosIdentity{ID: raw.ID}
+	if email, ok := raw.Traits["email"].(string); ok {
+		out.Email = strings.TrimSpace(email)
+	}
+	out.DisplayName = kratosDisplayName(raw.ID, raw.Traits, out.Email)
+	// RBAC groups come exclusively from admin-managed metadata_public.groups.
+	// traits.groups is deliberately ignored so users can never self-assign roles.
+	if list, ok := raw.MetadataPublic["groups"].([]any); ok {
+		for _, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			s = strings.TrimSpace(s)
+			if s != "" && !slices.Contains(out.Groups, s) {
+				out.Groups = append(out.Groups, s)
+			}
+		}
+		slices.Sort(out.Groups)
+	}
+	return out
+}
+
+func kratosDisplayName(id string, traits map[string]any, email string) string {
+	if name, ok := traits["name"].(string); ok && strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	if nameObj, ok := traits["name"].(map[string]any); ok {
+		first, _ := nameObj["first"].(string)
+		last, _ := nameObj["last"].(string)
+		full := strings.TrimSpace(strings.TrimSpace(first) + " " + strings.TrimSpace(last))
+		if full != "" {
+			return full
+		}
+	}
+	if username, ok := traits["username"].(string); ok && strings.TrimSpace(username) != "" {
+		return strings.TrimSpace(username)
+	}
+	if email != "" {
+		return email
+	}
+	return id
+}
+
+// nextKratosLink parses an RFC 8288 Link header and returns the rel="next" URL
+// only if it resolves to the exact same scheme and host as baseURL.
+func nextKratosLink(baseURL, currentURL *url.URL, header string) string {
+	if header == "" {
+		return ""
+	}
+	for _, part := range strings.Split(header, ",") {
+		sections := strings.Split(strings.TrimSpace(part), ";")
+		if len(sections) < 2 {
+			continue
+		}
+		rawTarget := strings.TrimSpace(sections[0])
+		if !strings.HasPrefix(rawTarget, "<") || !strings.HasSuffix(rawTarget, ">") {
+			continue
+		}
+		isNext := false
+		for _, param := range sections[1:] {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "rel") {
+				val := strings.Trim(strings.TrimSpace(v), `"`)
+				if strings.EqualFold(val, "next") {
+					isNext = true
+					break
+				}
+			}
+		}
+		if !isNext {
+			continue
+		}
+		target := strings.TrimSuffix(strings.TrimPrefix(rawTarget, "<"), ">")
+		parsed, err := url.Parse(target)
+		if err != nil {
+			return ""
+		}
+		resolved := currentURL.ResolveReference(parsed)
+		if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) || !strings.EqualFold(resolved.Host, baseURL.Host) {
+			return ""
+		}
+		return resolved.String()
+	}
+	return ""
+}

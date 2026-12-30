@@ -16,6 +16,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/assurance"
 	"github.com/mad-deecent/attest/internal/decision"
+	"github.com/mad-deecent/attest/internal/identity"
 	"github.com/mad-deecent/attest/internal/integration"
 	"github.com/mad-deecent/attest/internal/provider"
 )
@@ -28,7 +29,7 @@ type Settings struct {
 	// only admin credentials can change settings.
 	SetupComplete bool   `json:"setupComplete"`
 	PublicURL     string `json:"publicUrl,omitempty"`
-	// Provider says how the connection was made: keycloak, oidc, or config.
+	// Provider says how the connection was made: keycloak, ory, oidc, or config.
 	Provider     string                    `json:"provider,omitempty"`
 	OIDC         *OIDCConfig               `json:"oidc,omitempty"`
 	Policy       decision.Policy           `json:"policy"`
@@ -64,7 +65,15 @@ func (s *Server) build(st Settings) (*live, error) {
 		if st.OIDC.Issuer == "" {
 			return nil, errors.New("oidc.issuer is required")
 		}
-		l.oidc = &oidcVerifier{cfg: st.OIDC.withDefaults()}
+		cfg := st.OIDC.withDefaults()
+		if cfg.KratosAdminURL != "" {
+			u, err := parsePublicURL(cfg.KratosAdminURL)
+			if err != nil {
+				return nil, errors.New("oidc.kratosAdminUrl must be an absolute http(s) URL")
+			}
+			cfg.KratosAdminURL = u.String()
+		}
+		l.oidc = &oidcVerifier{cfg: cfg}
 	}
 	if st.PublicURL != "" {
 		u, err := parsePublicURL(st.PublicURL)
@@ -259,6 +268,7 @@ func (l *live) providerView() *providerView {
 func (s *Server) settingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/settings", s.asAdmin(s.getSettings))
 	mux.HandleFunc("POST /v1/settings/provider", s.asAdmin(s.connectProvider))
+	mux.HandleFunc("POST /v1/settings/provider/sync", s.asConsoleAdmin(s.syncProviderGroups))
 	mux.HandleFunc("GET /v1/settings/public-url", s.asAdmin(s.getPublicURL))
 	mux.HandleFunc("PUT /v1/settings/public-url", s.asAdmin(s.putPublicURL))
 	mux.HandleFunc("GET /v1/settings/policy", s.asAdmin(s.getPolicy))
@@ -417,10 +427,15 @@ func (s *Server) connectProvider(w http.ResponseWriter, r *http.Request, p Princ
 		if p.viaSetup && st.SetupComplete {
 			return statusError{http.StatusConflict, "setup completed while connecting; nothing was stored"}
 		}
+		rolesClaim := body.RolesClaim
+		if rolesClaim == "" {
+			rolesClaim = res.RolesClaim
+		}
 		st.Provider = body.Kind
 		st.OIDC = &OIDCConfig{
 			Issuer: res.Issuer, ClientID: res.ClientID,
-			Audience: body.Audience, RolesClaim: body.RolesClaim, Roles: body.Roles,
+			Audience: body.Audience, RolesClaim: rolesClaim, Roles: body.Roles,
+			KratosAdminURL: res.KratosAdminURL,
 		}
 		return nil
 	})
@@ -429,4 +444,82 @@ func (s *Server) connectProvider(w http.ResponseWriter, r *http.Request, p Princ
 	}
 	log.Printf("identity provider connected: %s at %s", body.Kind, res.Issuer)
 	reply(w, http.StatusOK, map[string]any{"provider": l.providerView(), "changes": res.Changes})
+}
+
+// syncProviderGroups pulls identities and admin-managed metadata_public.groups
+// from Ory Kratos Admin and reconciles linked attest identities and RBAC roles.
+func (s *Server) syncProviderGroups(w http.ResponseWriter, r *http.Request, _ Principal) {
+	if s.data == "" {
+		fail(w, errNoData.status, errNoData.msg)
+		return
+	}
+	l := s.cur()
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	identities, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).ListIdentities(ctx, 20)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	l = s.cur()
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
+		return
+	}
+	now := s.now()
+	issuer := l.oidc.cfg.Issuer
+	existingBySub := map[string]identity.Identity{}
+	for _, ident := range s.registry.List() {
+		if ident.Provider != nil && ident.Provider.Issuer == issuer {
+			existingBySub[ident.Provider.Subject] = ident
+		}
+	}
+
+	var synced, linked, updated, rolesUpdated int
+	for _, ki := range identities {
+		kept := l.filterPolicyRoles(ki.Groups)
+		prevIdent, alreadyLinked := existingBySub[ki.ID]
+		if !alreadyLinked && len(kept) == 0 {
+			continue
+		}
+		ident, err := s.registry.Link(identity.Provider{Issuer: issuer, Subject: ki.ID}, ki.DisplayName, now)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		synced++
+		if !alreadyLinked {
+			linked++
+		} else if prevIdent.DisplayName != ki.DisplayName {
+			updated++
+		}
+		prevRoles := slices.Clone(s.rbac.Roles(ident.ID))
+		slices.Sort(prevRoles)
+		if !slices.Equal(prevRoles, kept) {
+			if err := s.rbac.SetRoles(ident.ID, kept); err != nil {
+				fail(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			rolesUpdated++
+		}
+	}
+	if err := s.save(); err != nil {
+		log.Printf("save state: %v", err)
+		fail(w, http.StatusInternalServerError, errNotSaved.Error())
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{
+		"synced":       synced,
+		"linked":       linked,
+		"updated":      updated,
+		"rolesUpdated": rolesUpdated,
+		"checkedAt":    now,
+	})
 }

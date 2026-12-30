@@ -3,7 +3,7 @@
 // says what it affects before it is made, and applies at once.
 
 import { html, raw, put, host, clock } from '../lib/html.js';
-import { get, put as putJSON, plain, ApiError } from '../lib/api.js';
+import { get, post, put as putJSON, plain, ApiError } from '../lib/api.js';
 import { page, status, loading, loadFailed, problem, announce, narrow, keepFocus } from '../lib/ui.js';
 import { href, navigate } from '../lib/router.js';
 import { nav } from '../lib/shell.js';
@@ -28,9 +28,12 @@ const st = {
   /** @type {{ from: string, to: string }|null} */ moved: null,
   /** @type {pf.FormState} */ form: pf.blank(null),
   /** @type {pf.Change[]} */ lastChanges: [],
+  syncing: false,
+  syncMsg: '',
+  syncError: '',
 };
 
-const NAMES = { keycloak: 'Keycloak', oidc: 'Identity provider', config: 'Identity provider' };
+const NAMES = { keycloak: 'Keycloak', ory: 'Ory', oidc: 'Identity provider', config: 'Identity provider' };
 const providerName = (/** @type {any} */ p) => NAMES[/** @type {keyof NAMES} */ (p?.kind)] || 'Identity provider';
 
 /** @type {import('../lib/shell.js').Screen & { check: () => Promise<void> }} */
@@ -145,10 +148,13 @@ function providerDetail() {
       <dt>Issuer</dt><dd><code>${p.issuer}</code></dd>
       ${s && !s.reachable && s.problem ? html`<dt>Last error</dt><dd><code>${s.problem}</code></dd>` : ''}
       <dt>Roles read from</dt><dd><code>${p.rolesClaim}</code></dd>
+      ${p.kratosAdminUrl ? html`<dt>Kratos Admin</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}
       <dt>Audience</dt><dd>${p.audience ? html`<code>${p.audience}</code>` : 'Any'}</dd>
-      <dt>Connected by</dt><dd>${p.kind === 'keycloak' ? 'OIDC (Keycloak wizard)' : p.kind === 'config' ? 'A config file' : 'OIDC (manual client)'}</dd>
+      <dt>Connected by</dt><dd>${p.kind === 'keycloak' ? 'OIDC (Keycloak wizard)' : p.kind === 'ory' ? 'OIDC (Ory Hydra)' : p.kind === 'config' ? 'A config file' : 'OIDC (manual client)'}</dd>
     </dl></details>
-    <div class="acts"><button class="btn" type="button" data-edit="provider">Connect again…</button></div>`;
+    ${st.syncMsg ? html`<p class="consequence ok">${st.syncMsg}</p>` : ''}
+    ${st.syncError ? problem(st.syncError) : ''}
+    <div class="acts">${p.kratosAdminUrl ? html`<button class="btn" type="button" data-sync ${st.syncing ? raw('aria-busy="true" disabled') : ''}>${st.syncing ? 'Syncing…' : 'Sync Kratos groups'}</button>` : ''}<button class="btn" type="button" data-edit="provider">Connect again…</button></div>`;
 }
 
 function providerEdit() {
@@ -203,10 +209,10 @@ function addressDetail() {
   const p = st.settings.provider;
   const moved = st.moved
     ? html`<p class="consequence ok">Changed from ${host(st.moved.from)}.</p>${p?.clientId
-      ? html`<div class="consequence"><p>Your identity provider still sends people back to ${host(st.moved.from)}. ${p.kind === 'keycloak'
-        ? 'Connect Keycloak again now, and attest adds the new address there.'
+      ? html`<div class="consequence"><p>Your identity provider still sends people back to ${host(st.moved.from)}. ${p.kind === 'keycloak' || p.kind === 'ory'
+        ? `Connect ${providerName(p)} again now, and attest updates the redirect address there.`
         : html`Add <code>${st.moved.to}/enroll/callback</code> to the sign-in client’s redirect addresses at your provider.`}</p>
-        ${p.kind === 'keycloak' ? html`<div class="acts"><a class="btn primary" href="${href('connections', 'provider')}" data-edit-provider>Connect Keycloak again</a></div>` : ''}</div>` : ''}`
+        ${p.kind === 'keycloak' || p.kind === 'ory' ? html`<div class="acts"><a class="btn primary" href="${href('connections', 'provider')}" data-edit-provider>Connect ${providerName(p)} again</a></div>` : ''}</div>` : ''}`
     : '';
   return html`${head}${moved}
     <dl class="kv sec first">
@@ -233,7 +239,7 @@ function addressEffects() {
   const from = st.settings.publicUrl;
   const p = st.settings.provider;
   return html`<div class="consequence plain"><p>Enrollment and this console move to ${host(to)}. Anyone who opens ${host(from)} is sent there.</p></div>
-    ${p?.clientId ? html`<div class="consequence"><p>Your identity provider sends people back to ${host(from)} until you connect it again${p.kind === 'keycloak' ? ' (this page offers it next)' : ''}. Until then, signing in and enrolling at ${host(to)} fail.</p>
+    ${p?.clientId ? html`<div class="consequence"><p>Your identity provider sends people back to ${host(from)} until you connect it again${p.kind === 'keycloak' || p.kind === 'ory' ? ' (this page offers it next)' : ''}. Until then, signing in and enrolling at ${host(to)} fail.</p>
       <p>You stay signed in on this page. If you reload it, you’re sent to ${host(to)} and asked to sign in there.</p></div>` : ''}
     ${insecure(to) ? html`<p class="consequence">Without https, sign-in cookies cross your network unencrypted.</p>` : ''}`;
 }
@@ -247,6 +253,7 @@ function wire(main) {
     if (st.editing === 'provider' && pf.click(st.form, e)) { draw(); return; }
     if (t.closest('[data-retry]')) { load(); return; }
     if (t.closest('[data-check]')) { st.checking = true; draw(); await check(); nav(); draw(); return; }
+    if (t.closest('[data-sync]')) { await syncGroups(); return; }
     const edit = t.closest('[data-edit]');
     if (edit) {
       st.editing = /** @type {any} */ (edit.getAttribute('data-edit'));
@@ -312,6 +319,23 @@ async function applyAddress() {
   st.addrBusy = false;
   draw();
   /** @type {HTMLElement|null} */ (st.main?.querySelector(st.editing ? '[data-f="addr"]' : '.detail h2'))?.focus();
+}
+
+async function syncGroups() {
+  if (st.syncing) return;
+  st.syncing = true;
+  st.syncMsg = '';
+  st.syncError = '';
+  draw();
+  try {
+    const res = await post('/v1/settings/provider/sync');
+    st.syncMsg = `Synced ${res.synced} ${res.synced === 1 ? 'identity' : 'identities'} (${res.linked} new, ${res.rolesUpdated} role updates).`;
+    announce(st.syncMsg);
+  } catch (e) {
+    st.syncError = plain(e);
+  }
+  st.syncing = false;
+  draw();
 }
 
 async function applyProvider() {

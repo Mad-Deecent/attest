@@ -455,7 +455,7 @@ func TestUnsupportedProviders(t *testing.T) {
 	now := time.Now()
 	srv, _ := unconfigured(t, &now)
 	c := openSetup(t, srv)
-	for _, kind := range []string{"auth0", "ory"} {
+	for _, kind := range []string{"auth0"} {
 		var r connectReply
 		c.do("POST", "/v1/settings/provider", map[string]any{"kind": kind, "url": "https://x.example"}, http.StatusNotImplemented, &r)
 		if !strings.Contains(r.Error, "not yet supported") {

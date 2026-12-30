@@ -19,25 +19,34 @@ import (
 )
 
 // Credential is an optional one-time OAuth2 service-client credential
-// (client_credentials grant) for automated provider setup. Username/password
-// grants are not supported; leave all fields empty for guided OIDC setup.
+// (client_credentials grant) or bearer admin token for automated provider
+// setup. Username/password grants are not supported; leave all fields empty
+// for guided OIDC setup.
 type Credential struct {
 	Username     string `json:"username,omitempty"`
 	Password     string `json:"password,omitempty"`
 	ClientID     string `json:"clientId,omitempty"`
 	ClientSecret string `json:"clientSecret,omitempty"`
+	Token        string `json:"token,omitempty"`
 }
 
 func (c Credential) user() bool    { return c.Username != "" || c.Password != "" }
 func (c Credential) service() bool { return c.ClientID != "" || c.ClientSecret != "" }
+func (c Credential) token() bool   { return c.Token != "" }
 
 // Request is what a person fills in to connect a provider.
 type Request struct {
 	// Kind picks the adapter: keycloak, auth0, ory, or oidc for any issuer
 	// whose client the operator creates by hand.
 	Kind string `json:"kind"`
-	// URL is the provider's base URL (keycloak).
+	// URL is the provider's base URL (keycloak, or ory hydra public URL).
 	URL string `json:"url,omitempty"`
+	// AdminURL is the optional admin API base URL (ory hydra admin API) for
+	// automated PKCE client provisioning.
+	AdminURL string `json:"adminUrl,omitempty"`
+	// KratosAdminURL is the optional Ory Kratos Admin API base URL for
+	// directory verification and metadata_public.groups RBAC sync.
+	KratosAdminURL string `json:"kratosAdminUrl,omitempty"`
 	// Realm is the Keycloak realm people and agents live in.
 	Realm string `json:"realm,omitempty"`
 	// AdminRealm is where the admin credential lives, when not Realm (often
@@ -61,14 +70,16 @@ type Request struct {
 
 // Result is how to reach the provider, and what connecting changed there.
 type Result struct {
-	Issuer   string   `json:"issuer"`
-	ClientID string   `json:"clientId,omitempty"`
-	Changes  []Change `json:"changes"`
+	Issuer         string   `json:"issuer"`
+	ClientID       string   `json:"clientId,omitempty"`
+	RolesClaim     string   `json:"rolesClaim,omitempty"`
+	KratosAdminURL string   `json:"kratosAdminUrl,omitempty"`
+	Changes        []Change `json:"changes"`
 }
 
 // Change is one thing an adapter made sure of.
 type Change struct {
-	// Object is "role", "client", or "role grant".
+	// Object is "role", "client", "directory", or "role grant".
 	Object string `json:"object"`
 	Name   string `json:"name"`
 	// Action is created, found, updated, or skipped.
@@ -112,9 +123,11 @@ func For(kind string) (Provider, error) {
 	switch kind {
 	case "keycloak":
 		return Keycloak{Client: Client}, nil
+	case "ory":
+		return Ory{Client: Client}, nil
 	case "oidc":
 		return Manual{Client: Client}, nil
-	case "auth0", "ory":
+	case "auth0":
 		return unsupported(kind), nil
 	}
 	return nil, inputf("unknown provider kind %q (want keycloak, auth0, ory, or oidc)", kind)

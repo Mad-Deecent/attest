@@ -387,9 +387,14 @@ function ruleEditorView(permName) {
   const r = a.rule || {};
   const fga = r.fga || { enabled: false, engine: 'openfga', store: '', endpoint: '', objectType: permName.split('.')[0], relation: 'operator', resourceTpl: `${permName.split('.')[0]}:{zone}`, pushdown: true };
   const fgaObj = (fga.resourceTpl || `${fga.objectType || 'resource'}:{zone}`).replace('{zone}', 'kitchen');
-  const fgaPreview = fga.enabled
-    ? `Check(\n  user: "user:maya",\n  relation: "${fga.relation || 'operator'}",\n  object: "${fgaObj}"${fga.pushdown ? `,\n  context: { assurance_band: "${a.level || 'floor'}", zone: "kitchen" }` : ''}\n)`
-    : '// FGA disabled — evaluated using IdP RBAC roles only.';
+  const isKeto = fga.engine === 'ory-keto';
+  const ketoNs = fga.objectType || fga.store || 'resource';
+  const ketoObj = fgaObj.startsWith(`${ketoNs}:`) ? fgaObj.slice(ketoNs.length + 1) : fgaObj;
+  const fgaPreview = !fga.enabled
+    ? '// FGA disabled — evaluated using IdP RBAC roles only.'
+    : isKeto
+      ? `POST /relation-tuples/check\n{\n  "namespace": "${ketoNs}",\n  "object": "${ketoObj}",\n  "relation": "${fga.relation || 'operator'}",\n  "subject_id": "user:maya"\n}`
+      : `Check(\n  user: "user:maya",\n  relation: "${fga.relation || 'operator'}",\n  object: "${fgaObj}"${fga.pushdown ? `,\n  context: { assurance_band: "${a.level || 'floor'}", zone: "kitchen" }` : ''}\n)`;
   const rq = st.roleSearch.trim().toLowerCase();
   const rList = roleNames(p).filter((rn) => !rq || rn.toLowerCase().includes(rq));
   const originScope = r.originScope || 'same-zone';
@@ -505,21 +510,21 @@ function ruleEditorView(permName) {
               <div class="fields-2">
                 <label class="field">Engine<select id="fga-engine">
                   <option value="openfga" ${(fga.engine || 'openfga') === 'openfga' ? raw('selected') : ''}>OpenFGA</option>
-                  <option value="spicedb" ${fga.engine === 'spicedb' ? raw('selected') : ''}>SpiceDB</option>
                   <option value="ory-keto" ${fga.engine === 'ory-keto' ? raw('selected') : ''}>Ory Keto</option>
+                  <option value="spicedb" ${fga.engine === 'spicedb' ? raw('selected') : ''} disabled>SpiceDB (coming soon)</option>
                 </select></label>
-                <label class="field">Store ID<input class="mono-in" id="fga-store" value="${fga.store || ''}"></label>
+                <label class="field">${isKeto ? 'Namespace (optional if Object type set)' : 'Store ID'}<input class="mono-in" id="fga-store" value="${fga.store || ''}"></label>
               </div>
-              <label class="field">FGA API Endpoint<input class="mono-in" id="fga-endpoint" value="${fga.endpoint || ''}" placeholder="http://openfga:8080" required></label>
+              <label class="field">FGA API Endpoint<input class="mono-in" id="fga-endpoint" value="${fga.endpoint || ''}" placeholder="${isKeto ? 'http://ory-keto-read:4466' : 'http://openfga:8080'}" required></label>
               <div class="fields-2">
-                <label class="field">Object type<input class="mono-in" id="fga-type" value="${fga.objectType || ''}"></label>
+                <label class="field">${isKeto ? 'Namespace / object type' : 'Object type'}<input class="mono-in" id="fga-type" value="${fga.objectType || ''}"></label>
                 <label class="field">Relation<input class="mono-in" id="fga-rel" value="${fga.relation || ''}"></label>
               </div>
-              <label class="field">Resource template<input class="mono-in" id="fga-tpl" value="${fga.resourceTpl || ''}" placeholder="vault:{zone}"></label>
-              <label class="toggle-row mt-8">
+              <label class="field">Resource template<input class="mono-in" id="fga-tpl" value="${fga.resourceTpl || ''}" placeholder="${isKeto ? '{zone}' : 'vault:{zone}'}"></label>
+              ${isKeto ? '' : html`<label class="toggle-row mt-8">
                 <span><b class="small block-sub">Context pushdown</b><span class="small dim">Pass assurance_band &amp; zone to engine</span></span>
                 <input type="checkbox" id="fga-pushdown" ${fga.pushdown ? raw('checked') : ''}>
-              </label>` : ''}
+              </label>`}` : ''}
             <pre class="fga-preview">${fgaPreview}</pre>
           </section>
 

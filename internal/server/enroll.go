@@ -19,6 +19,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
+	"github.com/mad-deecent/attest/internal/provider"
 )
 
 // EnrollConfig configures the self-service enrollment page.
@@ -360,7 +361,8 @@ func (s *Server) finishEnroll(w http.ResponseWriter, r *http.Request, l *live, d
 		s.renderEnroll(w, r, http.StatusBadRequest, retry)
 		return
 	}
-	if err := s.rbac.SetRoles(ident.ID, l.policyRoles(claims, tok.AccessToken)); err != nil {
+	roles := l.resolvedProviderRoles(r.Context(), idt.Subject, claims, tok.AccessToken)
+	if err := s.rbac.SetRoles(ident.ID, l.filterPolicyRoles(roles)); err != nil {
 		s.renderEnroll(w, r, http.StatusInternalServerError, retry)
 		return
 	}
@@ -425,12 +427,10 @@ func finishSignIn(r *http.Request, l *live, nonce, verifier, what string) (signe
 	return signedIn{idt: idt, claims: claims, tok: tok}, http.StatusOK
 }
 
-// policyRoles reads the provider's roles for the person signing in and keeps
-// those the policy defines. Keycloak puts realm roles in the access token by
-// default, so it is the fallback when the ID token has no roles claim.
-func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string {
+// filterPolicyRoles keeps only roles defined in policy, deduplicated and sorted.
+func (l *live) filterPolicyRoles(roles []string) []string {
 	var kept []string
-	for _, role := range l.providerRoles(idClaims, accessToken) {
+	for _, role := range roles {
 		if _, defined := l.settings.Policy.Roles[role]; defined && !slices.Contains(kept, role) {
 			kept = append(kept, role)
 		}
@@ -439,14 +439,53 @@ func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string
 	return kept
 }
 
+// policyRoles reads the provider's roles for the person signing in and keeps
+// those the policy defines. Keycloak puts realm roles in the access token by
+// default, so it is the fallback when the ID token has no roles claim.
+func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string {
+	return l.filterPolicyRoles(l.providerRoles(idClaims, accessToken))
+}
+
+// providerRolesPresent returns the roles from the ID token or access token
+// claim path, and whether the claim was present (even as an empty list).
+func (l *live) providerRolesPresent(idClaims map[string]any, accessToken string) ([]string, bool) {
+	path := l.oidc.cfg.RolesClaim
+	if _, ok := claimAt(idClaims, path); ok {
+		return rolesAt(idClaims, path), true
+	}
+	accessClaims := unverifiedClaims(accessToken)
+	if _, ok := claimAt(accessClaims, path); ok {
+		return rolesAt(accessClaims, path), true
+	}
+	return nil, false
+}
+
 // providerRoles is every role the provider gave the person signing in, from
 // the ID token's roles claim or, failing that, the access token's.
 func (l *live) providerRoles(idClaims map[string]any, accessToken string) []string {
-	path := l.oidc.cfg.RolesClaim
-	if _, ok := claimAt(idClaims, path); !ok {
-		idClaims = unverifiedClaims(accessToken)
+	roles, _ := l.providerRolesPresent(idClaims, accessToken)
+	return roles
+}
+
+// resolvedProviderRoles reads roles from tokens first. An explicit claim (even
+// an empty list) is authoritative. Only when the claim is absent from both
+// tokens does it fall back to Ory Kratos Admin metadata_public.groups, failing
+// closed (returning nil) on any lookup error.
+func (l *live) resolvedProviderRoles(ctx context.Context, subject string, idClaims map[string]any, accessToken string) []string {
+	if roles, present := l.providerRolesPresent(idClaims, accessToken); present {
+		return roles
 	}
-	return rolesAt(idClaims, path)
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" || subject == "" {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ident, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).GetIdentity(lookupCtx, subject)
+	if err != nil {
+		log.Printf("kratos group lookup failed for %s: %v", subject, err)
+		return nil
+	}
+	return ident.Groups
 }
 
 // unverifiedClaims decodes a JWT payload without checking its signature. Only
