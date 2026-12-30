@@ -403,3 +403,33 @@ func TestKratosGetIdentityRejectsIDMismatch(t *testing.T) {
 		t.Fatalf("expected mismatch error with no groups leaked, got ident=%+v err=%v", got, err)
 	}
 }
+
+func TestKratosRejectsNullArrays(t *testing.T) {
+	mode := "null"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "null":
+			_, _ = w.Write([]byte(`null`))
+		case "page2-null":
+			if r.URL.Query().Get("page") == "2" {
+				_, _ = w.Write([]byte(`null`))
+				return
+			}
+			w.Header().Set("Link", `</admin/identities?page=2>; rel="next"`)
+			_, _ = w.Write([]byte(`[{"id":"id-1","traits":{"email":"a@example.com"}}]`))
+		}
+	}))
+	defer srv.Close()
+
+	ka := KratosAdmin{BaseURL: srv.URL, Client: Client}
+	if err := ka.Verify(t.Context()); err == nil {
+		t.Fatal("expected Verify to reject JSON null")
+	}
+	if got, err := ka.ListIdentities(t.Context(), 5); err == nil || len(got) != 0 {
+		t.Fatalf("expected first-page null to error with no results, got %+v err=%v", got, err)
+	}
+	mode = "page2-null"
+	if got, err := ka.ListIdentities(t.Context(), 5); err == nil || len(got) != 0 {
+		t.Fatalf("expected second-page null to error with no partial results, got %+v err=%v", got, err)
+	}
+}

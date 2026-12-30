@@ -215,6 +215,8 @@ func TestOryKetoClientAllowDenyAndFailClosed(t *testing.T) {
 		{"conflicting_second_decision", `{"allowed":true}{"allowed":false}`},
 		{"missing_allowed", `{}`},
 		{"null_allowed", `{"allowed":null}`},
+		{"non_boolean_allowed", `{"allowed":"true"}`},
+		{"non_object_top_level", `[true]`},
 		{"duplicate_allowed", `{"allowed":false,"allowed":true}`},
 		{"case_folded_duplicate_allowed", `{"allowed":false,"Allowed":true}`},
 		{"oversized_body", `{"allowed":true,"pad":"` + strings.Repeat("x", maxFGARespBytes+16) + `"}`},

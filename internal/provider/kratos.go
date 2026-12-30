@@ -90,7 +90,7 @@ func (k KratosAdmin) Verify(ctx context.Context) error {
 		return fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, resp.StatusCode)
 	}
 	var list []json.RawMessage
-	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &list); err != nil {
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &list); err != nil || list == nil {
 		return fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
 	}
 	return nil
@@ -183,7 +183,7 @@ func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]Kratos
 		}
 		var raws []rawKratosIdentity
 		dec := json.NewDecoder(bytes.NewReader(body))
-		if err := dec.Decode(&raws); err != nil {
+		if err := dec.Decode(&raws); err != nil || raws == nil {
 			return nil, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
 		}
 		if err := dec.Decode(&struct{}{}); err != io.EOF {
