@@ -17,7 +17,9 @@ import (
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
 	"github.com/mad-deecent/attest/internal/integration"
+	"github.com/mad-deecent/attest/internal/integration/protect"
 	"github.com/mad-deecent/attest/internal/perception"
+	"github.com/mad-deecent/attest/internal/secretbox"
 )
 
 // Principal is who a bearer token belongs to. Kinds hold disjoint powers: a
@@ -136,26 +138,35 @@ type Config struct {
 	// ResetSetup puts attest back into first-run setup, for an operator who
 	// has locked themselves out of settings. Set by a flag, never a file.
 	ResetSetup bool `json:"-"`
+	// SecretsKey is a 32-byte master key (base64 or 64-char hex) supplied via
+	// ATTEST_SECRETS_KEY to encrypt integration credentials at rest.
+	SecretsKey string `json:"-"`
+	// DiscoveryInterval controls background connector device discovery (default 2m).
+	DiscoveryInterval time.Duration `json:"-"`
 }
 
 type Server struct {
-	tokens      map[string]Principal
-	registry    *identity.Registry
-	fusion      *perception.Fusion
-	delegations *decision.Delegations
-	ledger         *decision.Ledger
-	shadowLog      *integration.ShadowLog
-	webhookReplays *integration.ReplayCache
-	rbac        *decision.RBAC
-	enroll      *enrollment
-	setup       *setup
-	console     *consoleSessions
-	bundledOry  *BundledOryConfig
-	data        string
-	live        atomic.Pointer[live]
-	settingsMu  sync.Mutex
-	saveMu      sync.Mutex
-	now         func() time.Time
+	tokens            map[string]Principal
+	registry          *identity.Registry
+	fusion            *perception.Fusion
+	delegations       *decision.Delegations
+	ledger            *decision.Ledger
+	shadowLog         *integration.ShadowLog
+	webhookReplays    *integration.ReplayCache
+	connectors        *integration.ConnectorRegistry
+	discovery         *integration.DiscoveryTracker
+	discoveryInterval time.Duration
+	secrets           *secretbox.Box
+	rbac              *decision.RBAC
+	enroll            *enrollment
+	setup             *setup
+	console           *consoleSessions
+	bundledOry        *BundledOryConfig
+	data              string
+	live              atomic.Pointer[live]
+	settingsMu        sync.Mutex
+	saveMu            sync.Mutex
+	now               func() time.Time
 }
 
 func New(cfg Config, now func() time.Time) (*Server, error) {
@@ -195,21 +206,43 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var box *secretbox.Box
+	if strings.TrimSpace(cfg.SecretsKey) != "" {
+		rawKey, err := secretbox.ParseKey(cfg.SecretsKey)
+		if err != nil {
+			return nil, fmt.Errorf("ATTEST_SECRETS_KEY: %w", err)
+		}
+		box, err = secretbox.New(rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("ATTEST_SECRETS_KEY: %w", err)
+		}
+	}
+	discInterval := cfg.DiscoveryInterval
+	if discInterval <= 0 {
+		discInterval = 2 * time.Minute
+	}
+	connectors := integration.NewConnectorRegistry()
+	connectors.Register(protect.Connector{Now: now})
+
 	s := &Server{
-		tokens:      cfg.Tokens,
-		registry:    registry,
-		fusion:      perception.NewFusion(cfg.Fusion, registry),
-		delegations: decision.NewDelegations(),
-		ledger:         decision.NewLedger(500),
-		shadowLog:      integration.NewShadowLog(200),
-		webhookReplays: integration.NewReplayCache(300 * time.Second),
-		rbac:        decision.NewRBAC(seedRoles),
-		enroll:      newEnrollment(cfg.Enroll),
-		setup:       &setup{},
-		console:     newConsoleSessions(),
-		bundledOry:  bundledOry,
-		data:        cfg.Data,
-		now:         now,
+		tokens:            cfg.Tokens,
+		registry:          registry,
+		fusion:            perception.NewFusion(cfg.Fusion, registry),
+		delegations:       decision.NewDelegations(),
+		ledger:            decision.NewLedger(500),
+		shadowLog:         integration.NewShadowLog(200),
+		webhookReplays:    integration.NewReplayCache(300 * time.Second),
+		connectors:        connectors,
+		discovery:         integration.NewDiscoveryTracker(),
+		discoveryInterval: discInterval,
+		secrets:           box,
+		rbac:              decision.NewRBAC(seedRoles),
+		enroll:            newEnrollment(cfg.Enroll),
+		setup:             &setup{},
+		console:           newConsoleSessions(),
+		bundledOry:        bundledOry,
+		data:              cfg.Data,
+		now:               now,
 	}
 	l, err := s.build(st)
 	if err != nil {

@@ -97,3 +97,15 @@ _Avoid_: Built-in microphone, audio recording
 **Shadow Mode**:
 An observe-only registration state where incoming **Evidence** is validated and tracked for schema and calibration drift without affecting live **Beliefs**, zone reachability, or **Decisions**.
 _Avoid_: Dry run, disabled, test mode
+
+**Connector**:
+A decoupled adapter behind a narrow interface that probes an external **Integration** and discovers its normalized devices without leaking vendor schemas into `attest`'s core API or UI.
+_Avoid_: Plugin, driver, vendor client
+
+**Discovered Device**:
+A normalized camera or sensor reported by a **Connector** carrying its category (`camera`, `motion_sensor`, `entry_sensor`, `other`), online state, and explicit capability flags (`faceRec`, `hasMic`, `motion`, `contact`) — keeping anonymous occupancy sensors distinct from identity-bearing **Modality Anchors**.
+_Avoid_: Raw entity, asset
+
+**Secret Envelope**:
+An AES-256-GCM encrypted representation of a write-only **Integration** credential (bound with `integrationId:field` associated data) keyed by the out-of-band `ATTEST_SECRETS_KEY` so plaintext API keys never rest in `attest.json` or return over HTTP.
+_Avoid_: Encoded key, masked token

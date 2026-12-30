@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/mad-deecent/attest/internal/perception"
@@ -66,10 +69,22 @@ func main() {
 		}
 	}
 
+	cfg.SecretsKey = os.Getenv("ATTEST_SECRETS_KEY")
+	if rawInterval := os.Getenv("ATTEST_DISCOVERY_INTERVAL"); rawInterval != "" {
+		d, err := time.ParseDuration(rawInterval)
+		if err != nil || d <= 0 {
+			log.Fatalf("invalid ATTEST_DISCOVERY_INTERVAL %q: must be a positive duration", rawInterval)
+		}
+		cfg.DiscoveryInterval = d
+	}
+
 	srv, err := server.New(cfg, time.Now)
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go srv.StartDiscovery(ctx)
 	log.Printf("attest listening on %s", cfg.Listen)
 	log.Fatal(http.ListenAndServe(cfg.Listen, srv.Handler()))
 }

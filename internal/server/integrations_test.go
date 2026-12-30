@@ -2,19 +2,24 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mad-deecent/attest/internal/integration"
+	"github.com/mad-deecent/attest/internal/perception"
+	"github.com/mad-deecent/attest/internal/secretbox"
 )
 
 func signWebhook(secret, ts string, body []byte) string {
@@ -194,5 +199,219 @@ func TestIntegrationsLifecycleShadowPromoteAndIngest(t *testing.T) {
 	hn.h.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for bad signature, got %d", badRec.Code)
+	}
+}
+
+type fakeConnector struct {
+	mu      sync.Mutex
+	kind    string
+	devices []integration.Device
+	wantKey string
+	err     error
+}
+
+func (f *fakeConnector) Kind() string { return f.kind }
+func (f *fakeConnector) Test(_ context.Context, cfg integration.ConnectionConfig) (integration.ProbeResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return integration.ProbeResult{}, f.err
+	}
+	if f.wantKey != "" && cfg.APIKey != f.wantKey {
+		return integration.ProbeResult{}, statusError{http.StatusUnauthorized, "bad api key"}
+	}
+	return integration.ProbeResult{Controller: "Fake NVR", Version: "1.2.3"}, nil
+}
+func (f *fakeConnector) Discover(_ context.Context, cfg integration.ConnectionConfig) (integration.DiscoverySnapshot, error) {
+	p, err := f.Test(context.Background(), cfg)
+	if err != nil {
+		return integration.DiscoverySnapshot{}, err
+	}
+	f.mu.Lock()
+	devs := append([]integration.Device(nil), f.devices...)
+	f.mu.Unlock()
+	return integration.DiscoverySnapshot{
+		ProbedAt: time.Date(2026, 12, 30, 6, 30, 0, 0, time.UTC),
+		Probe:    p,
+		Devices:  devs,
+	}, nil
+}
+
+func TestIntegrationEncryptionProbeSyncAndAutoDiscovery(t *testing.T) {
+	const masterKey = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	const apiKey = "PROTECT-PLAIN-API-KEY-NEVER-EXPOSE"
+	const webhookSec = "WEBHOOK-PLAIN-SECRET-NEVER-EXPOSE"
+
+	// 1. Without ATTEST_SECRETS_KEY, storing an API key fails closed (409).
+	noKeySrv, err := New(Config{
+		Tokens: map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+		Data:   filepath.Join(t.TempDir(), "nokey.json"),
+		Fusion: perception.DefaultConfig(),
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noKeyReq := httptest.NewRequest("POST", "/v1/integrations", strings.NewReader(`{"id":"p1","name":"Protect","kind":"unifi-protect","apiKey":"`+apiKey+`"}`))
+	noKeyReq.Header.Set("Authorization", "Bearer admin-tok")
+	noKeyReq.Header.Set("Content-Type", "application/json")
+	noKeyRec := httptest.NewRecorder()
+	noKeySrv.Handler().ServeHTTP(noKeyRec, noKeyReq)
+	if noKeyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when ATTEST_SECRETS_KEY missing, got %d %s", noKeyRec.Code, noKeyRec.Body.String())
+	}
+
+	// 2. With ATTEST_SECRETS_KEY, API key and webhook secret are encrypted at rest and write-only.
+	dataPath := filepath.Join(t.TempDir(), "attest.json")
+	srv, err := New(Config{
+		Tokens:     map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+		Data:       dataPath,
+		SecretsKey: masterKey,
+		Fusion:     perception.DefaultConfig(),
+	}, func() time.Time { return time.Date(2026, 12, 30, 6, 30, 0, 0, time.UTC) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeConnector{
+		kind:    integration.KindUniFiProtect,
+		wantKey: apiKey,
+		devices: []integration.Device{
+			{ID: "cam-1", Name: "Living Room", Category: integration.CategoryCamera, State: "online", Zone: "living-room", Capabilities: integration.DeviceCapabilities{FaceRec: true, HasMic: true}},
+			{ID: "sen-1", Name: "Hallway", Category: integration.CategoryMotionSensor, State: "online", Zone: "hallway", Capabilities: integration.DeviceCapabilities{Motion: true}},
+		},
+	}
+	srv.connectors.Register(fc)
+	h := srv.Handler()
+
+	do := func(method, path string, body any, want int, out any) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: got %d want %d: %s", method, path, rec.Code, want, rec.Body.String())
+		}
+		if out != nil && rec.Body.Len() > 0 {
+			if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+				t.Fatalf("decode %s %s: %v", method, path, err)
+			}
+		}
+		return rec.Body.Bytes()
+	}
+
+	// Probe before saving.
+	var probeRes struct {
+		Probe           integration.ProbeResult `json:"probe"`
+		Devices         []integration.Device    `json:"devices"`
+		SecretsKeyReady bool                    `json:"secretsKeyReady"`
+	}
+	do("POST", "/v1/integrations/probe", map[string]any{
+		"kind":               "unifi-protect",
+		"host":               "nvr.example.local",
+		"apiKey":             apiKey,
+		"allowSelfSignedTls": true,
+	}, http.StatusOK, &probeRes)
+	if !probeRes.SecretsKeyReady || len(probeRes.Devices) != 2 || probeRes.Devices[0].SyncStatus != "new" {
+		t.Fatalf("unexpected probe response: %+v", probeRes)
+	}
+
+	// Create integration with encrypted secrets and selected camera only.
+	var created integrationView
+	rawCreate := do("POST", "/v1/integrations", map[string]any{
+		"id":                 "protect-home",
+		"name":               "Home Protect",
+		"kind":               "unifi-protect",
+		"host":               "nvr.example.local",
+		"allowSelfSignedTls": true,
+		"apiKey":             apiKey,
+		"webhookSecret":      webhookSec,
+		"devices": []integration.Device{
+			{ID: "cam-1", Name: "Living Room", Category: integration.CategoryCamera, State: "online", Zone: "living-room", Capabilities: integration.DeviceCapabilities{FaceRec: true, HasMic: true}, VoiceBolton: true},
+		},
+		"ignoredDeviceIds": []string{"sen-1"},
+	}, http.StatusCreated, &created)
+	if !created.APIKeyConfigured || !created.WebhookSecretConfigured || !created.SecretsKeyReady {
+		t.Fatalf("expected configured secret flags, got %+v", created)
+	}
+	if strings.Contains(string(rawCreate), apiKey) || strings.Contains(string(rawCreate), webhookSec) || strings.Contains(string(rawCreate), secretbox.Prefix) {
+		t.Fatalf("API response leaked secret material: %s", string(rawCreate))
+	}
+
+	// Verify attest.json on disk contains NO plaintext secrets (only enc:v1: envelopes).
+	diskRaw, err := os.ReadFile(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskStr := string(diskRaw)
+	if strings.Contains(diskStr, apiKey) || strings.Contains(diskStr, webhookSec) || !strings.Contains(diskStr, secretbox.Prefix) {
+		t.Fatalf("attest.json leaked plaintext secret or missed enc:v1: envelope")
+	}
+
+	// Encrypted webhook secret still verifies signed webhooks.
+	whBody := []byte(`{"alarm":{"name":"Motion","triggers":[]}}`)
+	ts := strconv.FormatInt(srv.now().Unix(), 10)
+	whReq := httptest.NewRequest("POST", "/v1/ingest/webhooks/protect-home", bytes.NewReader(whBody))
+	whReq.Header.Set("X-Attest-Timestamp", ts)
+	whReq.Header.Set("X-Attest-Signature", signWebhook(webhookSec, ts, whBody))
+	whRec := httptest.NewRecorder()
+	h.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusAccepted {
+		t.Fatalf("expected encrypted webhook secret verification 202, got %d %s", whRec.Code, whRec.Body.String())
+	}
+
+	// Simulate adding 1 new camera and 1 new motion sensor on the controller.
+	fc.mu.Lock()
+	fc.devices = append(fc.devices,
+		integration.Device{ID: "cam-2", Name: "Office", Category: integration.CategoryCamera, State: "online", Zone: "office", Capabilities: integration.DeviceCapabilities{FaceRec: true}},
+		integration.Device{ID: "sen-2", Name: "Laundry", Category: integration.CategoryMotionSensor, State: "online", Zone: "laundry", Capabilities: integration.DeviceCapabilities{Motion: true}},
+	)
+	fc.mu.Unlock()
+
+	srv.RunDiscoveryOnce(context.Background())
+
+	var list []integrationView
+	do("GET", "/v1/integrations", nil, http.StatusOK, &list)
+	if len(list) != 1 || list[0].Discovery == nil || list[0].Discovery.NewDevicesCount != 2 {
+		t.Fatalf("expected 2 newly discovered devices (with sen-1 ignored), got %+v", list)
+	}
+	// Coverage must remain empty (shadow mode + new devices never auto-activated).
+	var cov []integration.ZoneCoverage
+	do("GET", "/v1/integrations/coverage", nil, http.StatusOK, &cov)
+	if len(cov) != 0 {
+		t.Fatalf("expected 0 coverage, got %+v", cov)
+	}
+
+	// Accept cam-2 and ignore sen-2 via PUT /devices -> NEW badge clears and camera syncs.
+	var synced integrationView
+	do("PUT", "/v1/integrations/protect-home/devices", map[string]any{
+		"devices": []integration.Device{
+			{ID: "cam-1", Name: "Living Room", Category: integration.CategoryCamera, State: "online", Zone: "living-room", Capabilities: integration.DeviceCapabilities{FaceRec: true, HasMic: true}, VoiceBolton: true},
+			{ID: "cam-2", Name: "Office", Category: integration.CategoryCamera, State: "online", Zone: "office", Capabilities: integration.DeviceCapabilities{FaceRec: true}},
+		},
+		"ignoredDeviceIds": []string{"sen-1", "sen-2"},
+	}, http.StatusOK, &synced)
+	if synced.Discovery == nil || synced.Discovery.NewDevicesCount != 0 || len(synced.Cameras) != 2 {
+		t.Fatalf("expected 0 pending new devices and 2 synced cameras, got %+v", synced)
+	}
+
+	// Re-running discovery keeps ignored devices suppressed.
+	srv.RunDiscoveryOnce(context.Background())
+	do("GET", "/v1/integrations", nil, http.StatusOK, &list)
+	if list[0].Discovery.NewDevicesCount != 0 {
+		t.Fatalf("ignored devices must stay suppressed, got %+v", list[0].Discovery)
+	}
+
+	// Promote to active -> coverage reflects both cameras (never motion sensors).
+	do("POST", "/v1/integrations/protect-home/promote", nil, http.StatusOK, nil)
+	do("GET", "/v1/integrations/coverage", nil, http.StatusOK, &cov)
+	if len(cov) != 2 || cov[0].Zone != "living-room" || cov[0].MaxBand != "corroborated" || cov[1].Zone != "office" || cov[1].MaxBand != "confident" {
+		t.Fatalf("unexpected coverage after promote: %+v", cov)
 	}
 }

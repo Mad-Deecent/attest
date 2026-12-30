@@ -15,12 +15,17 @@ HYDRA_ORIGIN="http://127.0.0.1:${HYDRA_PUBLIC_PORT}"
 KRATOS_PUBLIC_PORT="14433"
 KRATOS_ADMIN_PORT="14434"
 KRATOS_PUBLIC_URL="${ATTEST_ORIGIN}/kratos"
+MOCK_PROTECT_PORT="19443"
+MOCK_PROTECT_URL="https://127.0.0.1:${MOCK_PROTECT_PORT}"
+MOCK_PROTECT_KEY="test-protect-api-key-123"
+UAT_SECRETS_KEY="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 
 TMP="$(mktemp -d)"
 HYDRA_CID=""
 KRATOS_CID=""
 ATTEST_PID=""
 PROXY_PID=""
+PROTECT_PID=""
 EXIT_CODE=0
 
 cleanup() {
@@ -36,6 +41,10 @@ cleanup() {
       echo "--- proxy.log ---"
       cat "$TMP/proxy.log"
     fi
+    if [[ -f "$TMP/protect.log" ]]; then
+      echo "--- protect.log ---"
+      cat "$TMP/protect.log"
+    fi
     if [[ -n "$HYDRA_CID" ]]; then
       echo "--- hydra logs ---"
       docker logs "$HYDRA_CID" 2>&1 | tail -n 80
@@ -45,6 +54,7 @@ cleanup() {
       docker logs "$KRATOS_CID" 2>&1 | tail -n 80
     fi
   fi
+  [[ -n "$PROTECT_PID" ]] && kill "$PROTECT_PID" 2>/dev/null || true
   [[ -n "$PROXY_PID" ]] && kill "$PROXY_PID" 2>/dev/null || true
   [[ -n "$ATTEST_PID" ]] && kill "$ATTEST_PID" 2>/dev/null || true
   [[ -n "$HYDRA_CID" ]] && docker rm -f "$HYDRA_CID" >/dev/null 2>&1 || true
@@ -235,12 +245,26 @@ wait_ready "hydra admin" "http://127.0.0.1:${HYDRA_ADMIN_PORT}/health/ready"
 wait_ready "kratos public" "http://127.0.0.1:${KRATOS_PUBLIC_PORT}/health/ready"
 wait_ready "kratos admin" "http://127.0.0.1:${KRATOS_ADMIN_PORT}/health/ready"
 
+echo "Starting self-signed mock UniFi Protect server..."
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$TMP/protect-key.pem" \
+  -out "$TMP/protect-cert.pem" \
+  -days 1 -subj "/CN=127.0.0.1" >/dev/null 2>&1
+MOCK_PROTECT_PORT="$MOCK_PROTECT_PORT" \
+MOCK_PROTECT_API_KEY="$MOCK_PROTECT_KEY" \
+MOCK_PROTECT_CERT="$TMP/protect-cert.pem" \
+MOCK_PROTECT_KEY="$TMP/protect-key.pem" \
+  node "$SCRIPT_DIR/mock-protect.mjs" > "$TMP/protect.log" 2>&1 &
+PROTECT_PID=$!
+
 echo "Building attest binary..."
 (cd "$REPO_ROOT" && go build -o "$TMP/attest" ./cmd/attest)
 
 echo "Starting attest and same-origin proxy..."
 (
   cd "$TMP"
+  ATTEST_SECRETS_KEY="$UAT_SECRETS_KEY" \
+  ATTEST_DISCOVERY_INTERVAL="2s" \
   ATTEST_ORY_HYDRA_PUBLIC_URL="$HYDRA_ORIGIN" \
   ATTEST_ORY_HYDRA_ADMIN_URL="http://127.0.0.1:${HYDRA_ADMIN_PORT}" \
   ATTEST_ORY_KRATOS_PUBLIC_URL="$KRATOS_PUBLIC_URL" \
@@ -268,6 +292,9 @@ if [[ -z "$SETUP_CODE" ]]; then
   exit 1
 fi
 
-echo "Running Playwright UAT against real Chromium + real Hydra/Kratos..."
-ATTEST_UAT_URL="$ATTEST_ORIGIN" ATTEST_SETUP_CODE="$SETUP_CODE" \
+echo "Running Playwright UAT against real Chromium + real Hydra/Kratos + mock Protect..."
+ATTEST_UAT_URL="$ATTEST_ORIGIN" \
+ATTEST_SETUP_CODE="$SETUP_CODE" \
+PROTECT_UAT_HOST="$MOCK_PROTECT_URL" \
+PROTECT_UAT_KEY="$MOCK_PROTECT_KEY" \
   npx --prefix "$SCRIPT_DIR" playwright test --config "$SCRIPT_DIR/playwright.config.mjs"

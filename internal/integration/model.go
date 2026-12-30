@@ -22,22 +22,83 @@ const (
 // New integrations start in ModeShadow so events are validated and observed
 // without influencing live beliefs or zone coverage until promoted.
 type Integration struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Kind          string        `json:"kind"` // unifi-protect | frigate | voice-bolton | custom
-	Host          string        `json:"host,omitempty"`
-	Protocol      string        `json:"protocol,omitempty"` // ws+webhook | mqtt+go2rtc | http-oidc | webhook | grpc
-	Endpoint      string        `json:"endpoint,omitempty"`
-	WebhookSecret string        `json:"webhookSecret,omitempty"`
-	Calibration   string        `json:"calibration,omitempty"`
-	Mode          string        `json:"mode"` // shadow | active
-	Modality      string        `json:"modality,omitempty"`
-	EnrollURL     string        `json:"enrollUrl,omitempty"`
-	ErasureHook   string        `json:"erasureHook,omitempty"`
-	Cameras       []Camera      `json:"cameras,omitempty"`
-	Aliases       []SourceAlias `json:"aliases,omitempty"`
-	CreatedAt     time.Time     `json:"createdAt"`
-	UpdatedAt     time.Time     `json:"updatedAt"`
+	ID                 string        `json:"id"`
+	Name               string        `json:"name"`
+	Kind               string        `json:"kind"` // unifi-protect | frigate | voice-bolton | custom
+	Host               string        `json:"host,omitempty"`
+	Protocol           string        `json:"protocol,omitempty"` // ws+webhook | mqtt+go2rtc | http-oidc | webhook | grpc
+	Endpoint           string        `json:"endpoint,omitempty"`
+	AllowSelfSignedTLS bool          `json:"allowSelfSignedTls,omitempty"`
+	APIKeyEncrypted    string        `json:"apiKeyEncrypted,omitempty"`
+	WebhookSecret      string        `json:"webhookSecret,omitempty"`
+	Calibration        string        `json:"calibration,omitempty"`
+	Mode               string        `json:"mode"` // shadow | active
+	Modality           string        `json:"modality,omitempty"`
+	EnrollURL          string        `json:"enrollUrl,omitempty"`
+	ErasureHook        string        `json:"erasureHook,omitempty"`
+	Devices            []Device      `json:"devices,omitempty"`
+	IgnoredDeviceIDs   []string      `json:"ignoredDeviceIds,omitempty"`
+	Cameras            []Camera      `json:"cameras,omitempty"`
+	Aliases            []SourceAlias `json:"aliases,omitempty"`
+	CreatedAt          time.Time     `json:"createdAt"`
+	UpdatedAt          time.Time     `json:"updatedAt"`
+}
+
+// SyncCamerasFromDevices rebuilds ig.Cameras from CategoryCamera entries in
+// ig.Devices so ComputeCoverage and webhook parsers stay aligned.
+func SyncCamerasFromDevices(ig *Integration) {
+	cams := make([]Camera, 0)
+	for _, d := range ig.Devices {
+		if d.Category != CategoryCamera {
+			continue
+		}
+		cams = append(cams, Camera{
+			ID:          d.ID,
+			Name:        d.Name,
+			Zone:        d.Zone,
+			FaceRec:     d.Capabilities.FaceRec,
+			VoiceBolton: d.VoiceBolton,
+			AudioStream: d.AudioStream,
+		})
+	}
+	ig.Cameras = cams
+}
+
+// SyncDevicesFromCameras merges legacy PUT /cameras updates back into
+// ig.Devices while preserving synced non-camera sensors.
+func SyncDevicesFromCameras(ig *Integration) {
+	existingByID := make(map[string]Device, len(ig.Devices))
+	sensors := make([]Device, 0)
+	for _, d := range ig.Devices {
+		if d.Category == CategoryCamera {
+			existingByID[d.ID] = d
+		} else {
+			sensors = append(sensors, d)
+		}
+	}
+	next := make([]Device, 0, len(ig.Cameras)+len(sensors))
+	for _, c := range ig.Cameras {
+		d := existingByID[c.ID]
+		d.ID = c.ID
+		d.Name = c.Name
+		if d.Name == "" {
+			d.Name = c.ID
+		}
+		d.Category = CategoryCamera
+		d.Zone = c.Zone
+		d.Capabilities.FaceRec = c.FaceRec
+		if c.VoiceBolton {
+			d.Capabilities.HasMic = true
+		}
+		d.VoiceBolton = c.VoiceBolton
+		d.AudioStream = c.AudioStream
+		if d.State == "" {
+			d.State = "online"
+		}
+		next = append(next, d)
+	}
+	next = append(next, sensors...)
+	ig.Devices = next
 }
 
 // Camera binds an external camera ID to an attest zone and optionally routes
