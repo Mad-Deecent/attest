@@ -105,6 +105,27 @@ A token opens the endpoints its roles allow: `attest-admin`, `attest-producer`,
 your provider names them differently, and `audience` to require one. An agent
 is known to policy by the client the token was issued to.
 
+## Managing Users, Groups & Roles
+
+Open **Identities** in the console to view and organize people and groups across both **Users** and **Groups & Roles** tabs:
+
+- **Bundled Ory (managed in `attest`):** Add users, edit profiles, assign/remove groups and roles (`metadata_public.groups`), reset passwords, revoke sessions, delete users, and create/delete custom policy groups right from the console. `attest` blocks removing, disabling, or deleting the last active `attest-admin`.
+- **BYO Identity Providers (strictly read-only hydration):** `attest` syncs users, groups, and roles on startup, periodically, and on demand — it never writes back to your IdP.
+  - **External Ory:** Reads identities and `metadata_public.groups` from your configured Kratos Admin URL.
+  - **Keycloak:** Connect a dedicated **read-only** service client (`client_credentials`, stored encrypted via `ATTEST_SECRETS_KEY`).
+  - **Generic OIDC (no admin API):** Falls back to hydrating users when they sign in at `/enroll`.
+
+`attest` intentionally manages only its own users, groups/roles, policies, and agent grants — it does not act as a general-purpose OAuth2 client manager for unrelated apps.
+
+### Quick Best-Practice Guide (BYO Keycloak)
+
+1. **Create a dedicated read-only service client** (for example `attest-directory`) with **Client authentication ON**, **Service accounts roles ON**, and Standard/Direct flows OFF.
+2. Under the client's **Service account roles**, assign only `realm-management` read roles: `view-users`, `view-realm`, and `query-groups`. Never grant write or `realm-admin` rights for directory sync.
+3. **Keep your permission model simple:**
+   - Use **`attest-admin`** only for people who should configure `attest` (console access).
+   - Use human groups you actually want to gate in **Policy** (for example `resident`, `kids`, or `ops-engineer`) and select just those groups in the categorized import picker.
+   - Use `Policy` to map each group to room/device permissions and assurance bands, and use **Identities → User → Agent grants** for per-person delegations.
+
 ## Enrollment
 
 Once setup is complete, `/` is a sign-in page. "Continue with your account"

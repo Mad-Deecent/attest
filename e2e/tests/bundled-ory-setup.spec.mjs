@@ -236,4 +236,76 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   expect(cspViolations, `CSP violations detected in Protect flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
   expect(pageErrors, `Page errors detected in Protect flow: ${pageErrors.join(' | ')}`).toEqual([]);
   expect(consoleErrors, `Console errors detected in Protect flow: ${consoleErrors.join(' | ')}`).toEqual([]);
+
+  // 8. Bundled Ory cIAM directory UI: Users, Groups & Roles, Last-Admin Guard, Agent Grants.
+  await page.getByRole('link', { name: 'Identities' }).click();
+  await expect(page.getByRole('heading', { name: 'Identities' })).toBeVisible();
+  await expect(page.getByText('Built-in Ory · Managed here')).toBeVisible();
+  await expect(page.getByText(ADMIN_EMAIL).first()).toBeVisible();
+
+  // Create custom group "resident" -> immediately available in Policy.
+  await page.getByRole('tab', { name: /Groups & Roles/ }).click();
+  await page.getByRole('button', { name: '+ Create group' }).click();
+  const grpDlg = page.getByRole('dialog', { name: 'Create group' });
+  await grpDlg.locator('input[name="name"]').fill('resident');
+  await grpDlg.getByRole('button', { name: 'Create group' }).click();
+  await expect(grpDlg).toBeHidden();
+  await expect(page.locator('.detail h2', { hasText: 'resident' })).toBeVisible();
+
+  const polAfterGroup = await page.evaluate(async () => (await fetch('/v1/settings/policy')).json());
+  expect(Object.keys(polAfterGroup.roles || {})).toContain('resident');
+
+  // Switch to Users tab and create Maya Lin with "resident".
+  await page.getByRole('tab', { name: /Users/ }).click();
+  await page.getByRole('button', { name: '+ Add user' }).click();
+  const addDlg = page.getByRole('dialog', { name: 'Add user' });
+  await addDlg.locator('input[name="email"]').fill('maya@example.com');
+  await addDlg.locator('input[name="firstName"]').fill('Maya');
+  await addDlg.locator('input[name="lastName"]').fill('Lin');
+  await addDlg.locator('input[name="password"]').fill('maya-strong-password-99');
+  await addDlg.locator('input[name="confirm"]').fill('maya-strong-password-99');
+  await addDlg.locator('input[name="group"][value="resident"]').check();
+  await addDlg.getByRole('button', { name: 'Create user' }).click();
+  await expect(addDlg).toBeHidden();
+  await expect(page.locator('.detail h2', { hasText: 'Maya Lin' })).toBeVisible();
+
+  // Last-admin lockout guard: attempting to remove attest-admin from sole admin fails cleanly.
+  await page.locator('[data-sel-user]', { hasText: ADMIN_EMAIL }).click();
+  await expect(page.locator('.detail', { hasText: ADMIN_EMAIL })).toBeVisible();
+  await page.locator('input[data-ug-check="attest-admin"]').uncheck();
+  await page.getByRole('button', { name: 'Save groups' }).click();
+  await expect(page.getByText(/last active administrator/i)).toBeVisible();
+  // Chromium logs the intentional 409 Conflict from the last-admin guard as a console resource error.
+  expect(consoleErrors).toEqual(['Failed to load resource: the server responded with a status of 409 (Conflict)']);
+  consoleErrors.length = 0;
+
+  // Select Maya Lin -> add agent grant -> revoke it -> reset password -> revoke sessions -> delete user.
+  await page.locator('[data-sel-user]', { hasText: 'Maya Lin' }).click();
+  await page.getByRole('button', { name: '+ Grant agent access' }).click();
+  await page.locator('#grant-form input[name="agent"]').fill('assistant-agent');
+  await page.locator('#grant-form input[name="perm"][value="*"]').check();
+  await page.locator('#grant-form').getByRole('button', { name: 'Grant access' }).click();
+  await expect(page.locator('.detail', { hasText: 'assistant-agent' })).toBeVisible();
+  await page.locator('.detail').getByRole('button', { name: 'Revoke', exact: true }).click();
+  await expect(page.locator('#main').getByText('Grant revoked.', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Reset password' }).click();
+  const pwDlg = page.getByRole('dialog', { name: 'Reset password' });
+  await pwDlg.locator('input[name="password"]').fill('maya-updated-password-88');
+  await pwDlg.locator('input[name="confirm"]').fill('maya-updated-password-88');
+  await pwDlg.getByRole('button', { name: 'Set new password' }).click();
+  await expect(pwDlg).toBeHidden();
+
+  await page.getByRole('button', { name: 'Revoke sessions' }).click();
+  await expect(page.locator('#main').getByText('Sessions revoked.', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Delete user' }).click();
+  const delDlg = page.getByRole('dialog', { name: 'Delete user' });
+  await delDlg.getByRole('button', { name: 'Confirm delete' }).click();
+  await expect(delDlg).toBeHidden();
+  await expect(page.locator('[data-sel-user]', { hasText: 'Maya Lin' })).toHaveCount(0);
+
+  expect(cspViolations, `CSP violations detected in Identities flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
+  expect(pageErrors, `Page errors detected in Identities flow: ${pageErrors.join(' | ')}`).toEqual([]);
+  expect(consoleErrors, `Console errors detected in Identities flow: ${consoleErrors.join(' | ')}`).toEqual([]);
 });

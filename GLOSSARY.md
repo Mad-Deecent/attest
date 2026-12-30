@@ -107,5 +107,13 @@ A normalized camera or sensor reported by a **Connector** carrying its category 
 _Avoid_: Raw entity, asset
 
 **Secret Envelope**:
-An AES-256-GCM encrypted representation of a write-only **Integration** credential (bound with `integrationId:field` associated data) keyed by the out-of-band `ATTEST_SECRETS_KEY` so plaintext API keys never rest in `attest.json` or return over HTTP.
+An AES-256-GCM encrypted representation of a write-only **Integration** or **Directory** credential (bound with scoped associated data) keyed by the out-of-band `ATTEST_SECRETS_KEY` so plaintext secrets never rest in `attest.json` or return over HTTP.
 _Avoid_: Encoded key, masked token
+
+**Directory**:
+The identity provider source behind a narrow `DirectoryReader` (and, for bundled Ory only, `DirectoryWriter`) seam that hydrates users and **Directory Groups** into the console on startup, periodically, and on demand. BYO directories are strictly read-only.
+_Avoid_: User database, local auth table
+
+**Directory Group**:
+A named role or group hydrated from or managed in the **Directory** (`system` access roles such as `attest-admin`, `realm_role`, `group`, or `custom`) that can be imported via the categorized picker and bound to **Permissions** in `Policy`.
+_Avoid_: Tag, bucket
