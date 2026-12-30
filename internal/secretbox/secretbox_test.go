@@ -83,16 +83,15 @@ func TestSealOpenAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected ErrDecryptFailed for wrong key, got %v", err)
 	}
 
-	// Tampered ciphertext must fail.
-	buf := []byte(env1)
-	last := len(buf) - 1
-	if buf[last] == 'A' {
-		buf[last] = 'B'
-	} else {
-		buf[last] = 'A'
+	// Tampered ciphertext byte must fail (flip an actual decoded byte, not base64 padding bits).
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(env1, Prefix))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := box.Open(string(buf), aad); err == nil {
-		t.Fatal("expected tampered ciphertext to fail Open")
+	decoded[len(decoded)-1] ^= 0x01
+	tampered := Prefix + base64.RawURLEncoding.EncodeToString(decoded)
+	if _, err := box.Open(tampered, aad); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed for tampered ciphertext, got %v", err)
 	}
 
 	// Non-envelope input rejected.
