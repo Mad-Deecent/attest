@@ -498,12 +498,15 @@ func (s *Server) oryLogoutPost(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify the sign-out request.")
 		return
 	}
-	if l.oidc.cfg.KratosAdminURL != "" && logoutReq.Subject != "" {
-		if err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).DeleteSessions(ctx, logoutReq.Subject); err != nil {
-			log.Printf("ory auth: kratos delete sessions: %v", err)
-			s.renderAuthError(w, http.StatusBadGateway, "Unable to end your identity session.")
-			return
-		}
+	if l.oidc.cfg.KratosAdminURL == "" || logoutReq.Subject == "" {
+		log.Printf("ory auth: cannot revoke Kratos session on logout (kratosAdminUrl configured=%t, subject present=%t)", l.oidc.cfg.KratosAdminURL != "", logoutReq.Subject != "")
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to end your identity sessions: directory revocation is unavailable.")
+		return
+	}
+	if err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).DeleteSessions(ctx, logoutReq.Subject); err != nil {
+		log.Printf("ory auth: kratos delete sessions: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to end your identity sessions.")
+		return
 	}
 	redir, err := hydra.AcceptLogoutRequest(ctx, challenge)
 	if err != nil {

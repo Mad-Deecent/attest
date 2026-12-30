@@ -60,7 +60,7 @@
 
     {{- else if eq .Screen "logout"}}
     <h1>Sign out</h1>
-    <p class="lede">Confirm that you want to sign out of your identity session.</p>
+    <p class="lede">Confirm that you want to sign out of all active sessions for your account.</p>
     <form method="post" action="/auth/logout" class="form">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="challenge" value="{{.Challenge}}">

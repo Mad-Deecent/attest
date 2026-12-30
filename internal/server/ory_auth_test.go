@@ -31,6 +31,8 @@ type fakeOryAuth struct {
 	kratosErr      int
 	redirectTo     string
 	hydraMutations int
+	deleteCalls    int
+	deleteStatus   int
 	deletedSessID  string
 	lastAccept     map[string]any
 	lastScopes     []string
@@ -178,9 +180,14 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	})
 	kaMux.HandleFunc("DELETE /admin/identities/{id}/sessions", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		f.deletedSessID = r.PathValue("id")
+		f.deleteCalls++
+		st := f.deleteStatus
+		if st == 0 {
+			f.deletedSessID = r.PathValue("id")
+			st = http.StatusNoContent
+		}
 		f.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(st)
 	})
 	f.kratosAdmin = httptest.NewServer(kaMux)
 	t.Cleanup(f.kratosAdmin.Close)
@@ -514,26 +521,68 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 		t.Fatalf("logout render failed: %d", loResp.StatusCode)
 	}
 	loCookie, loRaw := mustCSRFCookie(t, loResp, "lo-1")
+	loRespOther, err := client.Get(base + "/auth/logout?logout_challenge=lo-other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loRespOther.Body.Close()
+	if loRespOther.StatusCode != http.StatusOK {
+		t.Fatalf("second logout render failed: %d", loRespOther.StatusCode)
+	}
+	loCookieOther, _ := mustCSRFCookie(t, loRespOther, "lo-other")
+
+	f.mu.Lock()
+	mutBefore, delBefore := f.hydraMutations, f.deleteCalls
+	f.mu.Unlock()
 	for _, tc := range []struct {
 		name    string
 		form    url.Values
 		cookies []*http.Cookie
 	}{
+		{"absent", url.Values{"challenge": {"lo-1"}, "action": {"accept"}}, nil},
 		{"cookie_only", url.Values{"challenge": {"lo-1"}, "action": {"accept"}}, []*http.Cookie{loCookie}},
 		{"form_only", url.Values{"csrf": {loRaw}, "challenge": {"lo-1"}, "action": {"accept"}}, nil},
 		{"mismatched", url.Values{"csrf": {"wrong"}, "challenge": {"lo-1"}, "action": {"accept"}}, []*http.Cookie{loCookie}},
+		{"cross_challenge", url.Values{"csrf": {loRaw}, "challenge": {"lo-other"}, "action": {"accept"}}, []*http.Cookie{loCookie, loCookieOther}},
 	} {
 		resp := postAuthForm(t, client, base+"/auth/logout", tc.form, tc.cookies...)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("logout CSRF %s: got %d, want 403", tc.name, resp.StatusCode)
 		}
 	}
+	f.mu.Lock()
+	mutAfter, delAfter := f.hydraMutations, f.deleteCalls
+	f.mu.Unlock()
+	if mutAfter != mutBefore || delAfter != delBefore {
+		t.Fatalf("logout CSRF failures triggered side effects: hydraMutations=%d->%d deleteCalls=%d->%d", mutBefore, mutAfter, delBefore, delAfter)
+	}
+
 	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loRaw}, "challenge": {"lo-1"}, "action": {"reject"}}, loCookie)
 	f.mu.Lock()
 	rej = f.lastReject
 	f.mu.Unlock()
 	if resp.StatusCode != http.StatusSeeOther || rej != "logout" {
 		t.Fatalf("expected logout reject 303, got %d reject=%q", resp.StatusCode, rej)
+	}
+
+	// Kratos session deletion failure fails closed (502) with zero Hydra logout accepts.
+	loFailResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loFailResp.Body.Close()
+	loFailCookie, loFailRaw := mustCSRFCookie(t, loFailResp, "lo-fail")
+	f.mu.Lock()
+	f.deleteStatus = http.StatusInternalServerError
+	mutBefore = f.hydraMutations
+	f.mu.Unlock()
+	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loFailRaw}, "challenge": {"lo-fail"}, "action": {"accept"}}, loFailCookie)
+	f.mu.Lock()
+	mutAfter = f.hydraMutations
+	f.deleteStatus = 0
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusBadGateway || mutAfter != mutBefore {
+		t.Fatalf("expected Kratos delete 500 -> 502 with 0 hydra accepts, got %d mutations=%d->%d", resp.StatusCode, mutBefore, mutAfter)
 	}
 
 	loResp2, err := client.Get(base + "/auth/logout?logout_challenge=lo-2")
