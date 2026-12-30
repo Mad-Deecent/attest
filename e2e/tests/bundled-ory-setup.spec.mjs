@@ -6,7 +6,9 @@ const ADMIN_EMAIL = 'admin@example.com';
 const ADMIN_PASSWORD = 'correct-horse-battery-staple-99';
 
 test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in without consent or CSP errors', async ({ page }) => {
-  test.skip(!SETUP_CODE, 'ATTEST_SETUP_CODE must be set (run via ./e2e/run-bundled-ory-uat.sh)');
+  if (!SETUP_CODE) {
+    throw new Error('ATTEST_SETUP_CODE must be set (run via ./e2e/run-bundled-ory-uat.sh)');
+  }
 
   /** @type {Array<{blockedURI: string, violatedDirective: string, effectiveDirective: string, sourceFile: string, documentURI: string}>} */
   const cspViolations = [];
@@ -97,29 +99,41 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   expect(pageErrors, `Page errors detected: ${pageErrors.join(' | ')}`).toEqual([]);
   expect(consoleErrors, `Console errors detected: ${consoleErrors.join(' | ')}`).toEqual([]);
 
-  // 6. Sign out and repeat sign-in from the front door.
+  // 6. Sign out, confirm session ended, and repeat sign-in from the front door.
   await page.getByRole('button', { name: 'Sign out' }).first().click();
-  await page.waitForURL((u) => u.pathname === '/' || u.pathname.startsWith('/console/sign-in'));
+  await page.waitForURL((u) => u.pathname === '/' || u.pathname === '/console/sign-in');
+
+  const signedOutSession = await page.evaluate(async () => {
+    const r = await fetch('/v1/console/session');
+    return { status: r.status, body: await r.json() };
+  });
+  expect(signedOutSession.status).toBe(200);
+  expect(signedOutSession.body.signedIn).toBe(false);
 
   await page.goto('/');
   await expect(page.getByRole('link', { name: /Continue with your account/i })).toBeVisible();
   await page.getByRole('link', { name: /Continue with your account/i }).click();
 
-  // Either Kratos session is still active (straight to /console/) or it prompts /auth/login.
-  await page.waitForURL((u) => u.pathname.startsWith('/console/') || u.pathname === '/auth/login');
-  if (new URL(page.url()).pathname === '/auth/login') {
-    await page.locator('input[name="identifier"]').fill(ADMIN_EMAIL);
+  // Wait specifically for either the Kratos login form or the authenticated Policy heading
+  // (never startsWith('/console/'), which would also match '/console/sign-in').
+  const loginInput = page.locator('input[name="identifier"]');
+  const policyHeading = page.getByRole('heading', { name: 'Policy' });
+  await expect(loginInput.or(policyHeading)).toBeVisible();
+  if (await loginInput.isVisible()) {
+    await loginInput.fill(ADMIN_EMAIL);
     await page.locator('input[name="password"]').fill(ADMIN_PASSWORD);
     await page.locator('button[type="submit"]').click();
   }
 
-  await expect(page).toHaveURL(/\/console\//);
+  await expect(policyHeading).toBeVisible();
+  await expect(page).toHaveURL(/\/console\/(policy|$)/);
   const sessionRes2 = await page.evaluate(async () => {
     const r = await fetch('/v1/console/session');
     return { status: r.status, body: await r.json() };
   });
   expect(sessionRes2.status).toBe(200);
   expect(sessionRes2.body.signedIn).toBe(true);
+  expect(sessionRes2.body.name).toBe(sessionRes.body.name);
 
   expect(consentScreens, `Unexpected consent screens rendered on re-login: ${consentScreens.join(', ')}`).toEqual([]);
   expect(cspViolations, `CSP violations detected on re-login: ${JSON.stringify(cspViolations)}`).toEqual([]);

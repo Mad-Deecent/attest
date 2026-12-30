@@ -203,8 +203,33 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 	if !strings.Contains(got["scope"].(string), "openid") || !strings.Contains(got["scope"].(string), "profile") || !strings.Contains(got["scope"].(string), "email") {
 		t.Fatalf("unexpected scopes: %v", got["scope"])
 	}
-	if skip, _ := got["skip_consent"].(bool); !skip {
-		t.Fatalf("expected additive update to enable skip_consent=true, got %+v", got)
+	if skip, _ := got["skip_consent"].(bool); skip {
+		t.Fatalf("must NOT elevate existing client with foreign redirect/unowned metadata to skip_consent=true: %+v", got)
+	}
+
+	// Owned client with exact attest redirect, origin, and standard scopes IS upgraded to skip_consent=true.
+	clients["owned"] = map[string]any{
+		"client_id":                  "owned",
+		"token_endpoint_auth_method": "none",
+		"redirect_uris":              []any{"https://attest.example.com/enroll/callback"},
+		"allowed_cors_origins":       []any{"https://attest.example.com"},
+		"grant_types":                []any{"authorization_code"},
+		"response_types":             []any{"code"},
+		"scope":                      "openid profile email",
+		"skip_consent":               false,
+		"metadata":                   map[string]any{"managed_by": "attest"},
+	}
+	reqOwned := req
+	reqOwned.ClientID = "owned"
+	resOwned, err := Ory{Client: Client}.Connect(t.Context(), reqOwned)
+	if err != nil {
+		t.Fatalf("owned client upgrade failed: %v", err)
+	}
+	if resOwned.Changes[0].Action != "updated" {
+		t.Fatalf("expected owned client to be updated with skip_consent, got %+v", resOwned.Changes[0])
+	}
+	if skip, _ := clients["owned"]["skip_consent"].(bool); !skip {
+		t.Fatalf("expected owned client skip_consent=true, got %+v", clients["owned"])
 	}
 
 	// 4. Existing confidential client is rejected.

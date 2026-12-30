@@ -295,8 +295,10 @@ func (a *oryAdmin) ensureClient(ctx context.Context, clientID string, public *ur
 		notes = append(notes, "added openid/profile scopes")
 	}
 	if skip, _ := existing["skip_consent"].(bool); !skip {
-		existing["skip_consent"] = true
-		notes = append(notes, "enabled skip_consent for first-party sign-in")
+		if isAttestOwnedFirstPartyClient(existing, redirect, origin) {
+			existing["skip_consent"] = true
+			notes = append(notes, "enabled skip_consent for first-party sign-in")
+		}
 	}
 	if len(notes) == 0 {
 		return change, nil
@@ -307,4 +309,37 @@ func (a *oryAdmin) ensureClient(ctx context.Context, clientID string, public *ur
 	change.Action = "updated"
 	change.Note = strings.Join(notes, "; ")
 	return change, nil
+}
+
+// isAttestOwnedFirstPartyClient verifies that an existing Hydra client is
+// explicitly managed by attest, has no foreign redirect URIs or CORS origins,
+// and only requests standard first-party identity scopes before enabling
+// skip_consent.
+func isAttestOwnedFirstPartyClient(existing map[string]any, wantRedirect, wantOrigin string) bool {
+	meta, _ := existing["metadata"].(map[string]any)
+	if owner, _ := meta["managed_by"].(string); owner != "attest" {
+		return false
+	}
+	if !onlyString(existing["redirect_uris"], wantRedirect) {
+		return false
+	}
+	if !onlyString(existing["allowed_cors_origins"], wantOrigin) {
+		return false
+	}
+	scopeStr, _ := existing["scope"].(string)
+	for _, sc := range strings.Fields(scopeStr) {
+		if !slices.Contains([]string{"openid", "profile", "email"}, sc) {
+			return false
+		}
+	}
+	return true
+}
+
+func onlyString(raw any, want string) bool {
+	list, ok := raw.([]any)
+	if !ok || len(list) != 1 {
+		return false
+	}
+	got, ok := list[0].(string)
+	return ok && got == want
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -146,18 +147,75 @@ func setAuthCookie(w http.ResponseWriter, l *live, name, value string, sameSite 
 func originOfURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		u.User != nil || strings.ContainsAny(u.Host, " \t\r\n;,") {
+		u.User != nil || strings.ContainsAny(u.Host, "* \t\r\n;,") {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" || strings.Contains(hostname, "*") {
+		return ""
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+	}
+	if strings.Contains(hostname, ":") {
+		hostname = "[" + hostname + "]"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if port != "" {
+		return scheme + "://" + hostname + ":" + port
+	}
+	return scheme + "://" + hostname
 }
 
-func consentRedirectURI(rawURL string) string {
+func consentRedirectURI(rawURL string, registered []string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return ""
 	}
-	return u.Query().Get("redirect_uri")
+	vals := u.Query()["redirect_uri"]
+	if len(vals) != 1 || vals[0] == "" {
+		return ""
+	}
+	got := vals[0]
+	if len(registered) > 0 && !slices.Contains(registered, got) {
+		return ""
+	}
+	return got
+}
+
+var firstPartyScopes = []string{"openid", "profile", "email"}
+
+func (l *live) isFirstPartyConsent(req provider.HydraConsentRequest) bool {
+	if l.oidc == nil || l.oidc.cfg.ClientID == "" || l.public == nil {
+		return false
+	}
+	if req.Client.ClientID != l.oidc.cfg.ClientID {
+		return false
+	}
+	if owner, _ := req.Client.Metadata["managed_by"].(string); owner != "attest" {
+		return false
+	}
+	wantRedirect := l.public.String() + "/enroll/callback"
+	if len(req.Client.RedirectURIs) > 0 {
+		for _, uri := range req.Client.RedirectURIs {
+			if uri != wantRedirect {
+				return false
+			}
+		}
+	}
+	for _, sc := range req.RequestedScope {
+		if !slices.Contains(firstPartyScopes, sc) {
+			return false
+		}
+	}
+	if len(req.RequestedAccessTokenAudience) > 0 {
+		return false
+	}
+	return true
 }
 
 func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
@@ -303,11 +361,19 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify identity permissions right now.")
 		return
 	}
-	firstParty := l.oidc != nil && l.oidc.cfg.ClientID != "" && req.Client.ClientID == l.oidc.cfg.ClientID
+	firstParty := l.isFirstPartyConsent(req)
 	if req.Skip || firstParty {
+		grantScopes := req.RequestedScope
+		grantAud := req.RequestedAccessTokenAudience
+		if firstParty {
+			grantScopes = slices.DeleteFunc(slices.Clone(req.RequestedScope), func(sc string) bool {
+				return !slices.Contains(firstPartyScopes, sc)
+			})
+			grantAud = nil
+		}
 		redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
-			GrantScope:               req.RequestedScope,
-			GrantAccessTokenAudience: req.RequestedAccessTokenAudience,
+			GrantScope:               grantScopes,
+			GrantAccessTokenAudience: grantAud,
 			Remember:                 true,
 			RememberFor:              3600,
 			Session:                  sessClaims,
@@ -325,7 +391,7 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		clientLabel = req.Client.ClientID
 	}
 	csrf := mintAuthCSRF(w, l, challenge)
-	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer, consentRedirectURI(req.RequestURL)}, authView{
+	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer, consentRedirectURI(req.RequestURL, req.Client.RedirectURIs)}, authView{
 		Screen:      "consent",
 		Title:       "Authorize · attest",
 		ClientLabel: clientLabel,
