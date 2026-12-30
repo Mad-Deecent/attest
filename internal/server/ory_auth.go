@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"html/template"
 	"io/fs"
@@ -99,7 +101,16 @@ func (l *live) oryAuthClients() (hydra provider.HydraFlowClient, kratosPub provi
 	if l.oidc == nil || l.oidc.cfg.HydraAdminURL == "" || l.oidc.cfg.KratosPublicURL == "" {
 		return hydra, kratosPub, false
 	}
-	return provider.HydraFlowClient{BaseURL: l.oidc.cfg.HydraAdminURL, Client: providerClient},
+	logoutOrigins := []string{l.oidc.cfg.Issuer}
+	if l.public != nil {
+		logoutOrigins = append(logoutOrigins, l.public.String())
+	}
+	return provider.HydraFlowClient{
+			BaseURL:       l.oidc.cfg.HydraAdminURL,
+			PublicURL:     l.oidc.cfg.Issuer,
+			LogoutOrigins: logoutOrigins,
+			Client:        providerClient,
+		},
 		provider.KratosPublicClient{BaseURL: l.oidc.cfg.KratosPublicURL, Client: providerClient},
 		true
 }
@@ -294,8 +305,7 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 	if clientLabel == "" {
 		clientLabel = req.Client.ClientID
 	}
-	csrf := randomToken()
-	setAuthCookie(w, l, authCSRFCookie, csrf, http.SameSiteStrictMode, int(authCookieTTL.Seconds()))
+	csrf := mintAuthCSRF(w, l, challenge)
 	s.writeAuthPage(w, http.StatusOK, "", authView{
 		Screen:      "consent",
 		Title:       "Authorize · attest",
@@ -307,13 +317,31 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func checkAuthCSRF(r *http.Request) bool {
+func challengeHash(challenge string) string {
+	sum := sha256.Sum256([]byte(challenge))
+	return hex.EncodeToString(sum[:])
+}
+
+func mintAuthCSRF(w http.ResponseWriter, l *live, challenge string) string {
+	tok := randomToken()
+	setAuthCookie(w, l, authCSRFCookie, tok+"."+challengeHash(challenge), http.SameSiteStrictMode, int(authCookieTTL.Seconds()))
+	return tok
+}
+
+func checkAuthCSRF(r *http.Request, challenge string) bool {
 	c, err := r.Cookie(authCSRFCookie)
-	if err != nil || c.Value == "" {
+	if err != nil || c.Value == "" || challenge == "" {
 		return false
 	}
-	tok := r.PostFormValue("csrf")
-	return tok != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(tok)) == 1
+	wantTok, wantHash, ok := strings.Cut(c.Value, ".")
+	if !ok || wantTok == "" || wantHash == "" {
+		return false
+	}
+	gotTok := r.PostFormValue("csrf")
+	gotHash := challengeHash(challenge)
+	return gotTok != "" &&
+		subtle.ConstantTimeCompare([]byte(wantTok), []byte(gotTok)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(wantHash), []byte(gotHash)) == 1
 }
 
 func (s *Server) oryConsentPost(w http.ResponseWriter, r *http.Request) {
@@ -328,18 +356,18 @@ func (s *Server) oryConsentPost(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadRequest, "Invalid consent form submission.")
 		return
 	}
-	if !checkAuthCSRF(r) {
+	challenge := r.PostFormValue("challenge")
+	if challenge == "" {
+		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+		s.renderAuthError(w, http.StatusBadRequest, "Missing consent challenge.")
+		return
+	}
+	if !checkAuthCSRF(r, challenge) {
 		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
 		s.renderAuthError(w, http.StatusForbidden, "This authorization form has expired. Please try signing in again.")
 		return
 	}
 	setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
-
-	challenge := r.PostFormValue("challenge")
-	if challenge == "" {
-		s.renderAuthError(w, http.StatusBadRequest, "Missing consent challenge.")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	req, err := hydra.GetConsentRequest(ctx, challenge)
@@ -406,8 +434,7 @@ func (s *Server) oryLogoutGet(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadGateway, "Unable to read the sign-out request.")
 		return
 	}
-	csrf := randomToken()
-	setAuthCookie(w, l, authCSRFCookie, csrf, http.SameSiteStrictMode, int(authCookieTTL.Seconds()))
+	csrf := mintAuthCSRF(w, l, challenge)
 	s.writeAuthPage(w, http.StatusOK, "", authView{
 		Screen:    "logout",
 		Title:     "Sign out · attest",
@@ -428,18 +455,18 @@ func (s *Server) oryLogoutPost(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadRequest, "Invalid sign-out form submission.")
 		return
 	}
-	if !checkAuthCSRF(r) {
+	challenge := r.PostFormValue("challenge")
+	if challenge == "" {
+		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+		s.renderAuthError(w, http.StatusBadRequest, "Missing logout challenge.")
+		return
+	}
+	if !checkAuthCSRF(r, challenge) {
 		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
 		s.renderAuthError(w, http.StatusForbidden, "This sign-out form has expired. Please try again.")
 		return
 	}
 	setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
-
-	challenge := r.PostFormValue("challenge")
-	if challenge == "" {
-		s.renderAuthError(w, http.StatusBadRequest, "Missing logout challenge.")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if r.PostFormValue("action") != "accept" {

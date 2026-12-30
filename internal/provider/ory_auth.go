@@ -62,10 +62,14 @@ type HydraConsentSession struct {
 
 // HydraFlowClient calls Ory Hydra's Admin OAuth2 login/consent/logout endpoints.
 // It never follows redirects, enforces strict JSON decoding, and validates all
-// returned redirect_to URLs as absolute http(s) URLs with a host.
+// returned redirect_to URLs against trusted public origins.
 type HydraFlowClient struct {
 	BaseURL string
-	Client  *http.Client
+	// PublicURL is Hydra's trusted public origin (issuer) for login/consent redirects.
+	PublicURL string
+	// LogoutOrigins lists trusted origins allowed for post-logout redirect_to (defaults to PublicURL).
+	LogoutOrigins []string
+	Client        *http.Client
 }
 
 func (h HydraFlowClient) httpClient() (*url.URL, string, *http.Client, error) {
@@ -80,13 +84,45 @@ func (h HydraFlowClient) httpClient() (*url.URL, string, *http.Client, error) {
 	return u, base, noRedirects(c), nil
 }
 
-func validateRedirectURL(raw string) (string, error) {
+func normalizedOrigin(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+func validateRedirectURL(raw string, allowedOrigins []string) (string, error) {
 	s := strings.TrimSpace(raw)
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return "", errors.New("hydra returned invalid redirect_to URL")
 	}
-	return u.String(), nil
+	if len(allowedOrigins) == 0 {
+		return "", errors.New("no trusted redirect origins configured for hydra")
+	}
+	got := normalizedOrigin(u)
+	for _, rawAllowed := range allowedOrigins {
+		if strings.TrimSpace(rawAllowed) == "" {
+			continue
+		}
+		au, err := url.Parse(strings.TrimSpace(rawAllowed))
+		if err != nil || (au.Scheme != "http" && au.Scheme != "https") || au.Host == "" {
+			continue
+		}
+		if got == normalizedOrigin(au) {
+			return u.String(), nil
+		}
+	}
+	return "", fmt.Errorf("hydra returned redirect_to origin %q outside trusted origins", got)
 }
 
 func (h HydraFlowClient) do(ctx context.Context, method, path, queryKey, challenge string, in, out any) error {
@@ -134,7 +170,7 @@ func (h HydraFlowClient) do(ctx context.Context, method, path, queryKey, challen
 	return nil
 }
 
-func (h HydraFlowClient) doRedirect(ctx context.Context, path, queryKey, challenge string, in any) (string, error) {
+func (h HydraFlowClient) doRedirect(ctx context.Context, path, queryKey, challenge string, in any, allowedOrigins []string) (string, error) {
 	var out *struct {
 		RedirectTo string `json:"redirect_to"`
 	}
@@ -144,7 +180,21 @@ func (h HydraFlowClient) doRedirect(ctx context.Context, path, queryKey, challen
 	if out == nil {
 		return "", errors.New("ory hydra admin returned empty redirect reply")
 	}
-	return validateRedirectURL(out.RedirectTo)
+	return validateRedirectURL(out.RedirectTo, allowedOrigins)
+}
+
+func (h HydraFlowClient) authOrigins() []string {
+	if strings.TrimSpace(h.PublicURL) == "" {
+		return nil
+	}
+	return []string{h.PublicURL}
+}
+
+func (h HydraFlowClient) logoutOrigins() []string {
+	if len(h.LogoutOrigins) > 0 {
+		return h.LogoutOrigins
+	}
+	return h.authOrigins()
 }
 
 func (h HydraFlowClient) GetLoginRequest(ctx context.Context, challenge string) (HydraLoginRequest, error) {
@@ -166,14 +216,14 @@ func (h HydraFlowClient) AcceptLoginRequest(ctx context.Context, challenge, subj
 		"subject":      subject,
 		"remember":     remember,
 		"remember_for": rememberFor,
-	})
+	}, h.authOrigins())
 }
 
 func (h HydraFlowClient) RejectLoginRequest(ctx context.Context, challenge, errCode, errDesc string) (string, error) {
 	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/login/reject", "login_challenge", challenge, map[string]any{
 		"error":             errCode,
 		"error_description": errDesc,
-	})
+	}, h.authOrigins())
 }
 
 func (h HydraFlowClient) GetConsentRequest(ctx context.Context, challenge string) (HydraConsentRequest, error) {
@@ -188,14 +238,14 @@ func (h HydraFlowClient) GetConsentRequest(ctx context.Context, challenge string
 }
 
 func (h HydraFlowClient) AcceptConsentRequest(ctx context.Context, challenge string, req HydraConsentAccept) (string, error) {
-	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/consent/accept", "consent_challenge", challenge, req)
+	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/consent/accept", "consent_challenge", challenge, req, h.authOrigins())
 }
 
 func (h HydraFlowClient) RejectConsentRequest(ctx context.Context, challenge, errCode, errDesc string) (string, error) {
 	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/consent/reject", "consent_challenge", challenge, map[string]any{
 		"error":             errCode,
 		"error_description": errDesc,
-	})
+	}, h.authOrigins())
 }
 
 func (h HydraFlowClient) GetLogoutRequest(ctx context.Context, challenge string) (HydraLogoutRequest, error) {
@@ -210,7 +260,7 @@ func (h HydraFlowClient) GetLogoutRequest(ctx context.Context, challenge string)
 }
 
 func (h HydraFlowClient) AcceptLogoutRequest(ctx context.Context, challenge string) (string, error) {
-	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/logout/accept", "logout_challenge", challenge, map[string]any{})
+	return h.doRedirect(ctx, "/admin/oauth2/auth/requests/logout/accept", "logout_challenge", challenge, map[string]any{}, h.logoutOrigins())
 }
 
 func (h HydraFlowClient) RejectLogoutRequest(ctx context.Context, challenge string) error {
@@ -269,7 +319,7 @@ func (k KratosPublicClient) httpClient() (*url.URL, string, *http.Client, error)
 	return u, base, noRedirects(c), nil
 }
 
-// Verify checks GET /health/ready returns HTTP 200.
+// Verify checks GET /health/ready returns HTTP 200 with JSON {"status":"ok"}.
 func (k KratosPublicClient) Verify(ctx context.Context) error {
 	baseURL, base, client, err := k.httpClient()
 	if err != nil {
@@ -289,6 +339,16 @@ func (k KratosPublicClient) Verify(ctx context.Context) error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("ory kratos public at %s: status %d", baseURL.Host, resp.StatusCode)
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if ct != "" && !strings.HasPrefix(ct, "application/json") {
+		return fmt.Errorf("ory kratos public at %s: /health/ready did not return JSON", baseURL.Host)
+	}
+	var body *struct {
+		Status string `json:"status"`
+	}
+	if err := decodeStrictJSON(resp.Body, 4096, &body); err != nil || body == nil || body.Status != "ok" {
+		return fmt.Errorf("ory kratos public at %s: unexpected /health/ready reply", baseURL.Host)
 	}
 	return nil
 }
@@ -396,10 +456,18 @@ func (k KratosPublicClient) GetLoginFlow(ctx context.Context, flowID, cookieHead
 	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &raw); err != nil || raw == nil || raw.UI == nil {
 		return KratosLoginFlow{}, fmt.Errorf("ory kratos public at %s: unexpected login flow reply", baseURL.Host)
 	}
+	if raw.ID != flowID {
+		return KratosLoginFlow{}, fmt.Errorf("ory kratos public at %s: login flow id mismatch", baseURL.Host)
+	}
 	actionURL, err := url.Parse(strings.TrimSpace(raw.UI.Action))
 	if err != nil || (actionURL.Scheme != "http" && actionURL.Scheme != "https") || actionURL.Host == "" ||
-		!strings.EqualFold(actionURL.Scheme, baseURL.Scheme) || !strings.EqualFold(actionURL.Host, baseURL.Host) {
+		actionURL.User != nil || actionURL.Fragment != "" ||
+		normalizedOrigin(actionURL) != normalizedOrigin(baseURL) {
 		return KratosLoginFlow{}, fmt.Errorf("ory kratos public at %s: login flow action origin mismatch", baseURL.Host)
+	}
+	wantPath := strings.TrimRight(baseURL.Path, "/") + "/self-service/login"
+	if strings.TrimRight(actionURL.Path, "/") != wantPath {
+		return KratosLoginFlow{}, fmt.Errorf("ory kratos public at %s: login flow action path mismatch", baseURL.Host)
 	}
 	method := strings.ToUpper(strings.TrimSpace(raw.UI.Method))
 	if method != http.MethodPost {

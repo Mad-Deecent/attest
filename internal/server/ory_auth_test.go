@@ -340,9 +340,21 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 		t.Fatalf("expected 403 without CSRF, got %d", resp.StatusCode)
 	}
 
+	// 2b. POST with CSRF token minted for cc-1 but targeting cc-other fails 403.
+	rawCSRF, _, _ := strings.Cut(csrfCookie.Value, ".")
+	wrongCh := url.Values{"csrf": {rawCSRF}, "challenge": {"cc-other"}, "action": {"accept"}}
+	req, _ = http.NewRequest(http.MethodPost, base+"/auth/consent", strings.NewReader(wrongCh.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(csrfCookie)
+	resp, _ = client.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched challenge binding, got %d", resp.StatusCode)
+	}
+
 	// 3. Valid POST intersects scopes (ignores injected "admin") and emits metadata_public.groups only.
 	form := url.Values{
-		"csrf":        {csrfCookie.Value},
+		"csrf":        {rawCSRF},
 		"challenge":   {"cc-1"},
 		"action":      {"accept"},
 		"grant_scope": {"profile", "injected-scope"},
@@ -395,7 +407,8 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 			loCSRF = c
 		}
 	}
-	loForm := url.Values{"csrf": {loCSRF.Value}, "challenge": {"lo-1"}, "action": {"reject"}}
+	loRawCSRF, _, _ := strings.Cut(loCSRF.Value, ".")
+	loForm := url.Values{"csrf": {loRawCSRF}, "challenge": {"lo-1"}, "action": {"reject"}}
 	req, _ = http.NewRequest(http.MethodPost, base+"/auth/logout", strings.NewReader(loForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(loCSRF)
