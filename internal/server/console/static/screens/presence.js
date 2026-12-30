@@ -2,20 +2,24 @@
 // unknown, conflicted, and low-confidence beliefs with warning marks.
 
 import { html, put, raw } from '../lib/html.js';
-import { get, plain } from '../lib/api.js';
-import { page, loading, loadFailed, mark, narrow, keepFocus } from '../lib/ui.js';
+import { get, post, plain } from '../lib/api.js';
+import { page, loading, loadFailed, mark, narrow, keepFocus, announce } from '../lib/ui.js';
 import { href } from '../lib/router.js';
 import { policy } from './policy.js';
 
 /**
- * @typedef {{ subject: { key: string, zone?: string }, state: string, leading?: string|null, displayName?: string,
+ * @typedef {{ subject: { key: string, zone?: string }, state: string, leading?: string|null, identityId?: string, identityStatus?: string,
+ *   displayName?: string, sightingCount?: number, snapshotRef?: string, lastSeenAt?: string,
  *   confidence: number, unknown: number, modalities: string[], candidates: { identityId: string, probability: number, modalities: string[] }[],
  *   band: string, validUntilByBand?: Record<string, string>, freshestAt: string, expiresAt: string, lowConfidence: boolean, diagnostic?: string }} PresenceEntry
  */
 
 const st = {
   /** @type {PresenceEntry[]|null} */ entries: null,
+  /** @type {any[]} */ people: [],
+  /** @type {any[]} */ groups: [],
   error: '',
+  actionErr: '',
   zone: 'all',
   /** @type {string|null} */ sel: null,
   /** @type {HTMLElement|null} */ main: null,
@@ -46,9 +50,14 @@ export const presence = {
 };
 
 async function load(silent = false) {
-  if (!silent) { st.error = ''; draw(); }
+  if (!silent) { st.error = ''; st.actionErr = ''; draw(); }
   try {
     st.entries = await get('/v1/presence') || [];
+    try {
+      const dir = await get('/v1/directory');
+      st.people = (dir?.users || []).filter((/** @type {any} */ u) => u.status !== 'unrecognized' && u.identityId);
+      st.groups = (dir?.groups || []).filter((/** @type {any} */ g) => g.name !== 'unknown' && !g.isSystem);
+    } catch { /* ignore if directory unavailable */ }
   } catch (e) {
     if (!silent) st.error = plain(e);
   }
@@ -98,13 +107,22 @@ function view() {
   </div>`;
 
   const row = (/** @type {PresenceEntry} */ e) => {
-    const unresolved = e.state !== 'resolved';
+    const isUnkIdent = e.identityStatus === 'unrecognized';
+    const unresolved = e.state !== 'resolved' || isUnkIdent;
     const warn = unresolved || e.lowConfidence;
-    const title = unresolved ? (e.state === 'ambiguous' ? 'Ambiguous speaker' : e.state === 'conflicted' ? 'Conflicted subject' : 'Unknown subject') : (e.displayName || e.leading || e.subject.key);
+    const title = isUnkIdent
+      ? (e.displayName || 'Unrecognized person')
+      : e.state !== 'resolved'
+        ? (e.state === 'ambiguous' ? 'Ambiguous speaker' : e.state === 'conflicted' ? 'Conflicted subject' : 'Unknown subject')
+        : (e.displayName || e.leading || e.subject.key);
     const active = st.sel === e.subject.key;
+    const pillText = isUnkIdent ? 'unrecognized' : (e.state !== 'resolved' ? e.state : e.band);
     return html`<a class="row r-pres${unresolved ? ' row-warn' : ''}" href="${href('presence', e.subject.key)}" ${active ? raw('aria-current="true"') : ''}>
-      <span><span class="name name-wrap">${warn ? mark('warn') : ''}${title}</span><span class="small dim mono block-sub">${e.subject.key}</span></span>
-      <span>${unresolved ? html`<span class="pill warn">${e.state}</span>` : html`<span class="pill${e.lowConfidence ? ' warn' : ' ok'}">${e.band}</span>`}</span>
+      <span class="person-cell">
+        ${e.snapshotRef && e.identityId ? html`<img class="avatar-sm" src="/v1/identities/${encodeURIComponent(e.identityId)}/snapshot?ref=${encodeURIComponent(e.snapshotRef)}" alt="${title}" loading="lazy">` : ''}
+        <span><span class="name name-wrap">${warn ? mark('warn') : ''}${title}</span><span class="small dim mono block-sub">${e.subject.key}</span></span>
+      </span>
+      <span>${unresolved ? html`<span class="pill warn">${pillText}</span>` : html`<span class="pill${e.lowConfidence ? ' warn' : ' ok'}">${pillText}</span>`}</span>
       <span class="small mono hide-sm${warn ? ' txt-warn' : ' dim'}">${e.diagnostic || (e.modalities || []).join(' + ') || '—'}</span>
       <span class="small mono hide-sm dim">${(e.confidence * 100).toFixed(1)}% · ${e.subject.zone || '—'}</span>
       <span class="small mono end${warn ? ' txt-warn' : ''}">${e.expiresAt && !unresolved ? fmtTTL(e.expiresAt) : fmtAge(e.freshestAt)}</span>
@@ -131,15 +149,45 @@ function view() {
 
 /** @param {PresenceEntry} e */
 function detailView(e) {
-  const unresolved = e.state !== 'resolved';
-  const title = unresolved ? (e.state === 'ambiguous' ? 'Ambiguous speaker' : e.state === 'conflicted' ? 'Conflicted subject' : 'Unknown subject') : (e.displayName || e.leading || e.subject.key);
+  const isUnkIdent = e.identityStatus === 'unrecognized' && !!e.identityId;
+  const unresolved = e.state !== 'resolved' || isUnkIdent;
+  const title = isUnkIdent
+    ? (e.displayName || 'Unrecognized person')
+    : e.state !== 'resolved'
+      ? (e.state === 'ambiguous' ? 'Ambiguous speaker' : e.state === 'conflicted' ? 'Conflicted subject' : 'Unknown subject')
+      : (e.displayName || e.leading || e.subject.key);
   const byBand = e.validUntilByBand || {};
+  const mergeTargets = st.people.filter((p) => p.identityId !== e.identityId);
   return html`
     <div class="dh">
-      <div><div class="kicker mono">${e.subject.zone || 'unassigned'} · ${e.subject.key}</div><h2>${title}</h2></div>
-      <span class="pill ${unresolved || e.lowConfidence ? 'warn' : 'ok'}">${unresolved ? html`${mark('warn')}${e.state} · floor only` : e.band}</span>
+      <div class="dh-id">
+        ${e.snapshotRef && e.identityId ? html`<img class="avatar-lg" src="/v1/identities/${encodeURIComponent(e.identityId)}/snapshot?ref=${encodeURIComponent(e.snapshotRef)}" alt="${title}">` : ''}
+        <div><div class="kicker mono">${e.subject.zone || 'unassigned'} · ${e.subject.key}</div><h2>${title}</h2></div>
+      </div>
+      <span class="pill ${unresolved || e.lowConfidence ? 'warn' : 'ok'}">${isUnkIdent ? html`${mark('warn')}unrecognized · unknown group` : unresolved ? html`${mark('warn')}${e.state} · floor only` : e.band}</span>
     </div>
     ${e.diagnostic ? html`<p class="consequence mb-12">${e.diagnostic}</p>` : ''}
+    ${st.actionErr ? html`<p class="problem mb-12">${st.actionErr}</p>` : ''}
+    ${isUnkIdent ? html`<div class="triage-grid mb-12">
+      ${mergeTargets.length ? html`<form class="triage-card" id="pres-merge-form" data-unk-id="${e.identityId}">
+        <h4>That’s an existing person</h4>
+        <div class="inline-row mt-8">
+          <select name="targetId" class="inline-sel" required>
+            ${mergeTargets.map((p) => html`<option value="${p.identityId}">${p.displayName || p.email || p.id}</option>`)}
+          </select>
+          <button type="submit" class="btn primary sm">Merge</button>
+        </div>
+      </form>` : ''}
+      <form class="triage-card" id="pres-promote-form" data-unk-id="${e.identityId}">
+        <h4>Promote to new person</h4>
+        <div class="fields-2 mt-8">
+          <label class="field">Name<input name="displayName" placeholder="e.g. Maria" required></label>
+          <label class="field">Group (optional)<input class="mono-in" name="newGroup" list="pres-group-choices" placeholder="e.g. housekeeper"></label>
+        </div>
+        <datalist id="pres-group-choices">${st.groups.map((g) => html`<option value="${g.name}"></option>`)}</datalist>
+        <div class="acts mt-8"><button type="submit" class="btn primary sm">Promote</button><a class="btn sm" href="${href('identities', e.identityId || '')}?tab=unrecognized">Full triage →</a></div>
+      </form>
+    </div>` : ''}
     <div class="ttl-grid">
       <div class="ttl-item"><div class="b">presumed</div><div class="v${byBand.presumed ? '' : ' off'}">${byBand.presumed ? fmtTTL(byBand.presumed) : 'lapsed'}</div></div>
       <div class="ttl-item"><div class="b">confident</div><div class="v${byBand.confident ? '' : ' off'}">${byBand.confident ? fmtTTL(byBand.confident) : 'lapsed'}</div></div>
@@ -154,7 +202,7 @@ function detailView(e) {
     </div>
     <div class="acts">
       <button type="button" class="btn primary sm" data-sim-subject="${e.subject.key}">Simulate decision →</button>
-      ${e.leading ? html`<a class="btn sm" href="${href('identities', e.leading)}">Open identity</a>` : ''}
+      ${e.leading && !isUnkIdent ? html`<a class="btn sm" href="${href('identities', e.leading)}">Open identity</a>` : ''}
     </div>`;
 }
 
@@ -166,5 +214,33 @@ function wire(root) {
   root.querySelector('[data-sim-subject]')?.addEventListener('click', (e) => {
     const subj = /** @type {HTMLElement} */ (e.target).getAttribute('data-sim-subject') || '';
     policy.openSimulator({ subject: subj });
+  });
+  const mForm = /** @type {HTMLFormElement|null} */ (root.querySelector('#pres-merge-form'));
+  if (mForm) mForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uid = mForm.getAttribute('data-unk-id') || '';
+    const targetId = String(new FormData(mForm).get('targetId') || '').trim();
+    st.actionErr = '';
+    try {
+      const merged = await post(`/v1/identities/${encodeURIComponent(uid)}/merge`, { targetId });
+      announce(`Merged into ${merged.displayName}.`);
+      await load();
+    } catch (err) { st.actionErr = plain(err); draw(); }
+  });
+  const pForm = /** @type {HTMLFormElement|null} */ (root.querySelector('#pres-promote-form'));
+  if (pForm) pForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uid = pForm.getAttribute('data-unk-id') || '';
+    const fd = new FormData(pForm);
+    const g = String(fd.get('newGroup') || '').trim();
+    st.actionErr = '';
+    try {
+      const promoted = await post(`/v1/identities/${encodeURIComponent(uid)}/promote`, {
+        displayName: String(fd.get('displayName') || '').trim(),
+        groups: g ? [g] : [],
+      });
+      announce(`Promoted ${promoted.displayName}.`);
+      await load();
+    } catch (err) { st.actionErr = plain(err); draw(); }
   });
 }

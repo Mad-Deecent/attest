@@ -89,6 +89,11 @@ class FakeAttest:
                     return self._send(202, None)
                 if self.path == "/v1/retirements":
                     return self._send(204, None)
+                if self.path == "/v1/producers/face/unrecognized":
+                    n = sum(1 for p, _, _ in fake.requests if p == "/v1/producers/face/unrecognized")
+                    return self._send(201, {"id": f"unknown-{n}", "displayName": f"Unknown #{n}", "status": "unrecognized"})
+                if self.path == "/v1/producers/face/sightings":
+                    return self._send(200, {"ok": True})
                 if self.path == "/v1/face-enrollment-tickets/redeem":
                     ident = fake.tickets.pop(body.get("ticket", ""), None)
                     return self._send(200, {"identityId": ident}) if ident else self._send(404, {"error": "unknown ticket"})

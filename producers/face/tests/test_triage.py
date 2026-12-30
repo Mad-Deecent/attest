@@ -1,0 +1,226 @@
+"""Tests for durable unknown clustering, BlobStore, embedding dedupe, and admin triage endpoints."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from attest_face.blob_store import LocalDiskBlobStore, create_blob_store, validate_key
+from attest_face.calibration import Calibration
+from attest_face.models import FaceDetection
+from attest_face.pipeline import FaceProcessor, crop_head_and_shoulders
+from attest_face.server import TriggerService, make_handler
+from attest_face.store import Store
+
+
+def _jpeg_bytes(w: int = 320, h: int = 240) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color=(90, 120, 150)).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _cal() -> Calibration:
+    return Calibration.from_json({
+        "id": "test-cal",
+        "a": 14.0,
+        "b": -5.5,
+        "bound": 8.0,
+        "model": "test-model",
+    })
+
+
+class _StubEngine:
+    def __init__(self, vecs: list[np.ndarray], *, score: float = 0.9, box: tuple[float, float, float, float] = (100, 60, 80, 80)):
+        self._vecs = vecs
+        self._idx = 0
+        self.score = score
+        self.box = box
+
+    def detect(self, image: Image.Image, *, score_threshold: float = 0.6) -> list[FaceDetection]:
+        if self.score < score_threshold:
+            return []
+        lm = np.zeros((5, 2), dtype=np.float32)
+        return [FaceDetection(bbox=self.box, score=self.score, landmarks=lm)]
+
+    def embed(self, image: Image.Image, detection: FaceDetection) -> np.ndarray:
+        v = self._vecs[min(self._idx, len(self._vecs) - 1)]
+        self._idx += 1
+        return v
+
+
+class _FakeAttest:
+    def __init__(self) -> None:
+        self.created: list[dict[str, Any]] = []
+        self.sightings: list[dict[str, Any]] = []
+        self.evidence: list[dict[str, Any]] = []
+
+    def create_unrecognized(self, **kwargs: Any) -> dict[str, Any]:
+        nid = f"unk-{len(self.created) + 1}"
+        self.created.append({"id": nid, **kwargs})
+        return {"id": nid, "displayName": f"Unknown #{len(self.created)}", "status": "unrecognized"}
+
+    def report_sighting(self, identity_id: str, **kwargs: Any) -> None:
+        self.sightings.append({"identityId": identity_id, **kwargs})
+
+    def post_evidence(self, payload: dict[str, Any]) -> None:
+        self.evidence.append(payload)
+
+
+def test_blob_store_validation_and_crud(tmp_path: Path) -> None:
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    blobs.put("id1/ref1.jpg", b"jpeg-data")
+    assert blobs.get("id1/ref1.jpg") == b"jpeg-data"
+    assert blobs.delete("id1/ref1.jpg") is True
+    assert blobs.get("id1/ref1.jpg") is None
+
+    for bad in ("", "/abs.jpg", "../escape.jpg", "id1/../escape.jpg", "id1//ref.jpg", "id1/"):
+        with pytest.raises(ValueError):
+            validate_key(bad)
+
+    blobs.put("id2/a.jpg", b"a")
+    blobs.put("id2/b.jpg", b"b")
+    assert blobs.delete_prefix("id2") == 2
+    assert blobs.get("id2/a.jpg") is None
+
+    with pytest.raises(ValueError, match="s3"):
+        create_blob_store({"backend": "s3"}, tmp_path)
+
+
+def test_head_and_shoulders_crop_and_dedupe(tmp_path: Path) -> None:
+    img = Image.new("RGB", (640, 480), color=(40, 60, 80))
+    # bbox is (x, y, w, h) — 80x80 face centered at (300, 160).
+    det = FaceDetection(bbox=(260, 120, 80, 80), score=0.92, landmarks=np.zeros((5, 2), dtype=np.float32))
+    crop = crop_head_and_shoulders(img, det)
+    with Image.open(io.BytesIO(crop)) as out:
+        assert out.format == "JPEG"
+        assert max(out.size) <= 320
+        assert 180 <= out.width <= 200 and 180 <= out.height <= 200
+
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    t0 = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # First sample saves crop.
+    ref1, count1, saved1 = store.add_sample(
+        "id-a", v1, "test-model", status="unrecognized", crop_bytes=crop, blob_store=blobs,
+        face_px=60, score=0.80, zone="kitchen", now=t0,
+    )
+    assert ref1 and count1 == 1 and saved1 is True
+
+    # Identical embedding & lower quality -> deduped (not saved).
+    _, count2, saved2 = store.add_sample(
+        "id-a", v1, "test-model", crop_bytes=crop, blob_store=blobs,
+        face_px=58, score=0.79, zone="kitchen", now=t0 + timedelta(seconds=10),
+    )
+    assert count2 == 1 and saved2 is False
+
+    # Identical embedding & much higher quality -> replaces existing ref in place.
+    ref3, count3, saved3 = store.add_sample(
+        "id-a", v1, "test-model", crop_bytes=crop, blob_store=blobs,
+        face_px=96, score=0.92, zone="kitchen", now=t0 + timedelta(seconds=20),
+    )
+    assert count3 == 1 and saved3 is True and ref3 != ref1
+    assert blobs.get(f"id-a/{ref1}.jpg") is None
+
+    # Distinct embedding saves new angle up to max_refs.
+    v2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    _, count4, saved4 = store.add_sample(
+        "id-a", v2, "test-model", crop_bytes=crop, blob_store=blobs,
+        face_px=75, score=0.88, zone="hallway", now=t0 + timedelta(seconds=30),
+    )
+    assert count4 == 2 and saved4 is True
+
+
+def test_cluster_unknowns_then_match_existing(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    attest = _FakeAttest()
+    v_maria = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_maria_2 = np.array([0.96, 0.28, 0.0, 0.0], dtype=np.float32)
+    engine = _StubEngine([v_maria, v_maria_2])
+    proc = FaceProcessor(engine, store, _cal(), active_model="test-model", attest=attest, blob_store=blobs)
+
+    jpeg = _jpeg_bytes()
+    proc.process_snapshot("cam1", "kitchen", "ev1", jpeg)
+    assert len(attest.created) == 1
+    assert attest.evidence[0]["candidates"] == [{"identityId": "unk-1", "llr": pytest.approx(proc.cal.llr(1.0, 80.0), abs=0.01)}]
+    assert store.get("unk-1") is not None
+
+    # Second sighting in another room collapses onto unk-1 instead of creating unk-2.
+    proc.process_snapshot("cam2", "dining-room", "ev2", jpeg)
+    assert len(attest.created) == 1
+    assert any(s["identityId"] == "unk-1" and s["zone"] == "dining-room" for s in attest.sightings)
+
+
+def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    jpeg = _jpeg_bytes(160, 160)
+    store.add_sample("src-1", v1, "test-model", status="unrecognized", crop_bytes=jpeg, blob_store=blobs, face_px=80, score=0.9)
+    store.add_sample("tgt-1", v2, "test-model", status="known", crop_bytes=jpeg, blob_store=blobs, face_px=90, score=0.95)
+
+    class _NoopSnapshots:
+        def fetch(self, camera_id: str) -> bytes:
+            raise AssertionError("unused")
+
+    proc = FaceProcessor(_StubEngine([v1]), store, _cal(), active_model="test-model", blob_store=blobs)
+    svc = TriggerService(proc, _NoopSnapshots(), trigger_token="secret-tok", trigger_loopback_only=True)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        # Unauthorized fails closed.
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{base}/admin/crops/src-1", timeout=5)
+        assert exc.value.code == 401
+
+        # Authorized crop fetch returns JPEG with nosniff.
+        req = urllib.request.Request(f"{base}/admin/crops/src-1", headers={"Authorization": "Bearer secret-tok"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+            assert r.headers["Content-Type"] == "image/jpeg"
+            assert r.headers["X-Content-Type-Options"] == "nosniff"
+            assert r.read().startswith(b"\xff\xd8")
+
+        # Merge src-1 into tgt-1.
+        req = urllib.request.Request(
+            f"{base}/admin/identities/merge",
+            data=json.dumps({"sourceId": "src-1", "targetId": "tgt-1"}).encode(),
+            method="POST",
+            headers={"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read())
+            assert body["snapshotCount"] == 2
+            assert body["primaryRef"]
+        assert store.get("src-1") is None
+        assert len(store.list_refs("tgt-1") or []) == 2
+
+        # Delete tgt-1 removes faceprint + blobs.
+        req = urllib.request.Request(
+            f"{base}/admin/identities/tgt-1",
+            method="DELETE",
+            headers={"Authorization": "Bearer secret-tok"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+        assert store.get("tgt-1") is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

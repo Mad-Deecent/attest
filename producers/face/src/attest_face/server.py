@@ -14,14 +14,16 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 from .attest_client import RedeemUnavailable
-from .pipeline import FaceProcessor, decode_image
+from .pipeline import FaceProcessor, crop_head_and_shoulders, decode_image
 from .snapshot import SnapshotError, SnapshotSource, UnknownCameraError
 
 log = logging.getLogger("attest_face.server")
@@ -29,6 +31,7 @@ log = logging.getLogger("attest_face.server")
 MAX_TRIGGER_BODY = 64 * 1024
 ENROLL_PATHS = ("/enroll", "/face-enroll")
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class TriggerService:
@@ -132,7 +135,24 @@ class TriggerService:
                 return 401, {"error": "face enrollment ticket is invalid, used, or expired"}
             emb = self.processor.engine.embed(img, d)
             replaced = self.processor.store.get(identity) is not None
-            self.processor.store.put(identity, emb, self.embedding_model, sample_count=1)
+            if self.processor.blob_store is not None:
+                crop = crop_head_and_shoulders(img, d)
+                self.processor.store.add_sample(
+                    identity,
+                    emb,
+                    self.embedding_model,
+                    status="known",
+                    crop_bytes=crop,
+                    blob_store=self.processor.blob_store,
+                    face_px=d.min_side,
+                    score=d.score,
+                    zone="enroll",
+                    max_refs=self.processor.max_refs_per_identity,
+                    dedupe_cosine=self.processor.ref_dedupe_cosine,
+                    cooldown_seconds=self.processor.ref_cooldown_seconds,
+                )
+            else:
+                self.processor.store.put(identity, emb, self.embedding_model, sample_count=1)
         log.info("enrolled face for an identity%s", " (replaced)" if replaced else "")
         return 201, {"identityId": identity, "samples": 1, "replaced": replaced}
 
@@ -153,7 +173,7 @@ class TriggerService:
             if identity is None:
                 return 401, {"error": "face deletion ticket is invalid, used, or expired"}
             try:
-                held = self.processor.store.delete(identity)
+                held = self.processor.store.delete(identity, blob_store=self.processor.blob_store)
             except OSError as e:
                 log.error("could not delete faceprint after attest released it: %s", e)
                 return 500, {"error": "attest no longer lists your face, but deletion failed here. Please try again.", "deleted": False}
@@ -195,6 +215,54 @@ class TriggerService:
                 log.error("face inference failed for %s: %s", cam_key, type(e).__name__)
                 return 500, {"error": "face inference failed"}
         return 200, res.to_json()
+
+    def handle_admin_get_crop(self, identity_id: str, ref_id: str = "") -> tuple[int, bytes | dict[str, Any]]:
+        if not _SAFE_ID_RE.match(identity_id) or (ref_id and not _SAFE_ID_RE.match(ref_id)):
+            return 400, {"error": "invalid id"}
+        if self.processor.blob_store is None:
+            return 404, {"error": "crop storage is not enabled"}
+        refs = self.processor.store.list_refs(identity_id)
+        if not refs:
+            return 404, {"error": "no crops found"}
+        target = next((r for r in refs if r.ref_id == ref_id), None) if ref_id else refs[0]
+        if target is None or not target.blob_key:
+            return 404, {"error": "crop not found"}
+        data = self.processor.blob_store.get(target.blob_key)
+        if data is None:
+            return 404, {"error": "crop blob missing"}
+        return 200, data
+
+    def handle_admin_list_refs(self, identity_id: str) -> tuple[int, dict[str, Any]]:
+        if not _SAFE_ID_RE.match(identity_id):
+            return 400, {"error": "invalid id"}
+        refs = self.processor.store.list_refs(identity_id)
+        if refs is None:
+            return 404, {"error": "identity not found"}
+        return 200, {"refs": [r.to_meta() for r in refs]}
+
+    def handle_admin_merge(self, source_id: str, target_id: str) -> tuple[int, dict[str, Any]]:
+        if not _SAFE_ID_RE.match(source_id) or not _SAFE_ID_RE.match(target_id) or source_id == target_id:
+            return 400, {"error": "invalid sourceId or targetId"}
+        with self._lock:
+            res = self.processor.store.merge(
+                source_id,
+                target_id,
+                blob_store=self.processor.blob_store,
+                max_refs=self.processor.max_refs_per_identity,
+            )
+        if res is None:
+            return 404, {"error": "source identity not found"}
+        primary_ref, total = res
+        return 200, {"primaryRef": primary_ref or "", "snapshotCount": total}
+
+    def handle_admin_delete(self, identity_id: str) -> tuple[int, dict[str, Any]]:
+        if not _SAFE_ID_RE.match(identity_id):
+            return 400, {"error": "invalid id"}
+        with self._lock:
+            deleted = self.processor.store.delete(identity_id, blob_store=self.processor.blob_store)
+        if not deleted:
+            return 404, {"error": "identity not found"}
+        return 200, {"deleted": True}
 
 
 def make_handler(svc: TriggerService) -> type[BaseHTTPRequestHandler]:
@@ -242,15 +310,55 @@ def make_handler(svc: TriggerService) -> type[BaseHTTPRequestHandler]:
                 return self._reply(403, {"error": "origin not allowed"})
             self._reply(204, None)
 
+        def _require_admin(self) -> bool:
+            if self.client_address[0] not in LOOPBACK_HOSTS:
+                self._reply(403, {"error": "admin endpoint is restricted to loopback"})
+                return False
+            if not svc.authorized(self.headers.get("Authorization", ""), self.headers.get("X-Face-Trigger-Token", "")):
+                self._reply(401, {"error": "missing or invalid token"})
+                return False
+            return True
+
+        def _reply_jpeg(self, data: bytes) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=30")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
-            if self.path == "/healthz":
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/healthz":
                 return self._reply(204, None)
-            if self.path in ENROLL_PATHS:
+            if path in ENROLL_PATHS:
                 return self._reply(200, svc.enroll_requirements())
+            if path.startswith("/admin/crops/"):
+                if not self._require_admin():
+                    return
+                parts = [urllib.parse.unquote(p) for p in path[len("/admin/crops/"):].split("/") if p]
+                if len(parts) not in (1, 2):
+                    return self._reply(404, {"error": "not found"})
+                status, payload = svc.handle_admin_get_crop(parts[0], parts[1] if len(parts) == 2 else "")
+                if status == 200 and isinstance(payload, bytes):
+                    return self._reply_jpeg(payload)
+                return self._reply(status, payload if isinstance(payload, dict) else {"error": "not found"})
+            if path.startswith("/admin/identities/") and path.endswith("/refs"):
+                if not self._require_admin():
+                    return
+                ident_id = urllib.parse.unquote(path[len("/admin/identities/"):-len("/refs")])
+                return self._reply(*svc.handle_admin_list_refs(ident_id))
             self._reply(404, {"error": "not found"})
 
         def do_DELETE(self) -> None:
-            if self.path not in ENROLL_PATHS:
+            path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/admin/identities/"):
+                if not self._require_admin():
+                    return
+                ident_id = urllib.parse.unquote(path[len("/admin/identities/"):])
+                return self._reply(*svc.handle_admin_delete(ident_id))
+            if path not in ENROLL_PATHS:
                 return self._reply(404, {"error": "not found"})
             ticket = self._enroll_ticket()
             if ticket is None:
@@ -258,7 +366,24 @@ def make_handler(svc: TriggerService) -> type[BaseHTTPRequestHandler]:
             self._reply(*svc.handle_delete_face(ticket))
 
         def do_POST(self) -> None:
-            if self.path in ENROLL_PATHS:
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/admin/identities/merge":
+                if not self._require_admin():
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    return self._reply(411, {"error": "Content-Length required"})
+                if n < 0 or n > MAX_TRIGGER_BODY:
+                    return self._reply(413, {"error": "request body too large"})
+                try:
+                    body = json.loads(self.rfile.read(n))
+                except ValueError:
+                    return self._reply(400, {"error": "invalid JSON"})
+                if not isinstance(body, dict):
+                    return self._reply(400, {"error": "JSON object required"})
+                return self._reply(*svc.handle_admin_merge(str(body.get("sourceId") or ""), str(body.get("targetId") or "")))
+            if path in ENROLL_PATHS:
                 ticket = self._enroll_ticket()
                 if ticket is None:
                     return

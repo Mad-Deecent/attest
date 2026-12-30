@@ -11,13 +11,35 @@ import (
 	"time"
 )
 
+const (
+	// StatusKnown marks a recognized person (IdP-linked or passwordless local profile).
+	StatusKnown = "known"
+	// StatusUnrecognized marks a durable identity minted for an unrecognized sighting.
+	StatusUnrecognized = "unrecognized"
+)
+
 // Identity is a person attest may perceive. ID is the only durable join;
 // DisplayName is presentation.
 type Identity struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"displayName"`
+	// Status is "known" (default when empty) or "unrecognized".
+	Status string `json:"status,omitempty"`
 	// Provider links the identity to an account at an identity provider.
+	// Optional: passwordless local profiles and unrecognized identities leave it nil.
 	Provider *Provider `json:"provider,omitempty"`
+	// Optional non-auth profile metadata.
+	Email        string `json:"email,omitempty"`
+	Phone        string `json:"phone,omitempty"`
+	Relationship string `json:"relationship,omitempty"`
+	Notes        string `json:"notes,omitempty"`
+	// Sighting metadata updated by producers (never raw media or embeddings).
+	FirstSeenAt   *time.Time `json:"firstSeenAt,omitempty"`
+	LastSeenAt    *time.Time `json:"lastSeenAt,omitempty"`
+	LastZone      string     `json:"lastZone,omitempty"`
+	SightingCount int        `json:"sightingCount,omitempty"`
+	SnapshotRef   string     `json:"snapshotRef,omitempty"`
+	SnapshotCount int        `json:"snapshotCount,omitempty"`
 	// VoiceEnrolledAt is when a voice producer last enrolled this identity.
 	// The recording itself never reaches attest.
 	VoiceEnrolledAt *time.Time `json:"voiceEnrolledAt,omitempty"`
@@ -26,6 +48,21 @@ type Identity struct {
 	FaceEnrolledAt *time.Time `json:"faceEnrolledAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	UpdatedAt      time.Time  `json:"updatedAt"`
+}
+
+// IsUnrecognized reports whether this identity awaits triage/promotion.
+func (id Identity) IsUnrecognized() bool {
+	return id.Status == StatusUnrecognized
+}
+
+// ProfileInput carries optional non-auth profile fields for local profiles,
+// promotions, and metadata updates.
+type ProfileInput struct {
+	DisplayName  string
+	Email        string
+	Phone        string
+	Relationship string
+	Notes        string
 }
 
 // Provider names an account at an identity provider. It is a link, never a key.
@@ -149,6 +186,159 @@ func (r *Registry) SetFaceEnrolledAt(id string, at *time.Time, now time.Time) (p
 	ident.UpdatedAt = now
 	r.ids[id] = ident
 	return prev, true
+}
+
+// CreateUnrecognized mints a durable unrecognized identity for a unique sighting.
+func (r *Registry) CreateUnrecognized(displayName, zone, snapshotRef string, snapshotCount int, now time.Time) Identity {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	first := now
+	last := now
+	ident := Identity{
+		ID:            NewID(),
+		DisplayName:   displayName,
+		Status:        StatusUnrecognized,
+		FirstSeenAt:   &first,
+		LastSeenAt:    &last,
+		LastZone:      zone,
+		SightingCount: 1,
+		SnapshotRef:   snapshotRef,
+		SnapshotCount: snapshotCount,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if snapshotRef != "" {
+		at := now
+		ident.FaceEnrolledAt = &at
+	}
+	r.ids[ident.ID] = ident
+	return ident
+}
+
+// CreateProfile creates a passwordless, email-optional local identity.
+func (r *Registry) CreateProfile(in ProfileInput, now time.Time) (Identity, error) {
+	if in.DisplayName == "" {
+		return Identity{}, errors.New("displayName is required")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ident := Identity{
+		ID:           NewID(),
+		DisplayName:  in.DisplayName,
+		Status:       StatusKnown,
+		Email:        in.Email,
+		Phone:        in.Phone,
+		Relationship: in.Relationship,
+		Notes:        in.Notes,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	r.ids[ident.ID] = ident
+	return ident, nil
+}
+
+// UpdateProfile updates optional profile fields (and display name when set).
+// When promote is true, Status becomes "known".
+func (r *Registry) UpdateProfile(id string, in ProfileInput, promote bool, now time.Time) (Identity, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ident, ok := r.ids[id]
+	if !ok {
+		return Identity{}, errors.New("no such identity")
+	}
+	if in.DisplayName != "" {
+		ident.DisplayName = in.DisplayName
+	}
+	ident.Email = in.Email
+	ident.Phone = in.Phone
+	ident.Relationship = in.Relationship
+	ident.Notes = in.Notes
+	if promote {
+		ident.Status = StatusKnown
+	}
+	ident.UpdatedAt = now
+	r.ids[id] = ident
+	return ident, nil
+}
+
+// RecordSighting increments an identity's sighting metadata without touching
+// its profile, status, or roles.
+func (r *Registry) RecordSighting(id, zone, snapshotRef string, snapshotCount int, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ident, ok := r.ids[id]
+	if !ok {
+		return false
+	}
+	if ident.FirstSeenAt == nil || now.Before(*ident.FirstSeenAt) {
+		first := now
+		ident.FirstSeenAt = &first
+	}
+	if ident.LastSeenAt == nil || !now.Before(*ident.LastSeenAt) {
+		last := now
+		ident.LastSeenAt = &last
+		if zone != "" {
+			ident.LastZone = zone
+		}
+	}
+	ident.SightingCount++
+	if snapshotRef != "" {
+		ident.SnapshotRef = snapshotRef
+		at := now
+		if ident.FaceEnrolledAt == nil {
+			ident.FaceEnrolledAt = &at
+		}
+	}
+	if snapshotCount > 0 {
+		ident.SnapshotCount = snapshotCount
+	}
+	ident.UpdatedAt = now
+	r.ids[id] = ident
+	return true
+}
+
+// MergeStats folds source's sighting and face metadata into target.
+func (r *Registry) MergeStats(targetID string, source Identity, mergedRef string, mergedRefCount int, now time.Time) (Identity, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	target, ok := r.ids[targetID]
+	if !ok {
+		return Identity{}, false
+	}
+	target.SightingCount += source.SightingCount
+	if source.FirstSeenAt != nil && (target.FirstSeenAt == nil || source.FirstSeenAt.Before(*target.FirstSeenAt)) {
+		t := *source.FirstSeenAt
+		target.FirstSeenAt = &t
+	}
+	if source.LastSeenAt != nil && (target.LastSeenAt == nil || source.LastSeenAt.After(*target.LastSeenAt)) {
+		t := *source.LastSeenAt
+		target.LastSeenAt = &t
+		if source.LastZone != "" {
+			target.LastZone = source.LastZone
+		}
+	}
+	if mergedRef != "" {
+		target.SnapshotRef = mergedRef
+	} else if target.SnapshotRef == "" && source.SnapshotRef != "" {
+		target.SnapshotRef = source.SnapshotRef
+	}
+	if mergedRefCount > 0 {
+		target.SnapshotCount = mergedRefCount
+	} else if source.SnapshotCount > target.SnapshotCount {
+		target.SnapshotCount = source.SnapshotCount
+	}
+	if target.FaceEnrolledAt == nil {
+		if source.FaceEnrolledAt != nil {
+			t := *source.FaceEnrolledAt
+			target.FaceEnrolledAt = &t
+		} else if mergedRef != "" {
+			t := now
+			target.FaceEnrolledAt = &t
+		}
+	}
+	target.UpdatedAt = now
+	r.ids[targetID] = target
+	return target, true
 }
 
 func (r *Registry) Get(id string) (Identity, bool) {

@@ -260,6 +260,49 @@ func (f *Fusion) RetireSource(source string) {
 	f.pruneOrphanedZones()
 }
 
+// RemapIdentity rewrites any active evidence candidates referencing sourceID
+// to targetID (keeping the higher LLR when targetID is already present in the
+// same evidence record) so merging an unrecognized identity updates live
+// beliefs immediately.
+func (f *Fusion) RemapIdentity(sourceID, targetID string) {
+	if sourceID == "" || targetID == "" || sourceID == targetID {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for s, ev := range f.records {
+		hasSrc := false
+		for _, c := range ev.Candidates {
+			if c.IdentityID == sourceID {
+				hasSrc = true
+				break
+			}
+		}
+		if !hasSrc {
+			continue
+		}
+		merged := make([]Candidate, 0, len(ev.Candidates))
+		targetIdx := -1
+		for _, c := range ev.Candidates {
+			if c.IdentityID == sourceID {
+				c.IdentityID = targetID
+			}
+			if c.IdentityID == targetID {
+				if targetIdx >= 0 {
+					if c.LLR > merged[targetIdx].LLR {
+						merged[targetIdx].LLR = c.LLR
+					}
+					continue
+				}
+				targetIdx = len(merged)
+			}
+			merged = append(merged, c)
+		}
+		ev.Candidates = merged
+		f.records[s] = ev
+	}
+}
+
 // RetireIdentity removes a deleted identity from all live evidence.
 func (f *Fusion) RetireIdentity(id string) {
 	f.mu.Lock()

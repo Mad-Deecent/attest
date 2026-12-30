@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -19,6 +22,7 @@ const (
 	faceTriggerQueueSize = 32
 	faceTriggerCooldown  = 3 * time.Second
 	faceTriggerTimeout   = 15 * time.Second
+	faceAdminMaxCropSize = 5 * 1024 * 1024 // 5 MiB cap for head-and-shoulders reference crops
 )
 
 type faceCameraTarget struct {
@@ -208,4 +212,237 @@ func (c *faceTriggerClient) send(ctx context.Context, job faceTriggerJob) {
 		return
 	}
 	_ = resp.Body.Close()
+}
+
+type faceCropRef struct {
+	RefID      string  `json:"refId"`
+	FacePx     float64 `json:"facePx"`
+	Score      float64 `json:"score"`
+	CapturedAt string  `json:"capturedAt"`
+	Zone       string  `json:"zone,omitempty"`
+	CameraID   string  `json:"cameraId,omitempty"`
+	EventID    string  `json:"eventId,omitempty"`
+}
+
+// faceAdminClient calls strictly loopback admin routes on the co-located
+// attest-face sidecar using the pod-ephemeral RAM token.
+type faceAdminClient struct {
+	baseURL string
+	token   string
+	client  *http.Client
+}
+
+func newFaceAdminClient(triggerURL, token string) *faceAdminClient {
+	u := strings.TrimSpace(triggerURL)
+	t := strings.TrimSpace(token)
+	if u == "" || t == "" || !isLoopbackTriggerURL(u) {
+		return nil
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return nil
+	}
+	base := parsed.Scheme + "://" + parsed.Host
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &faceAdminClient{
+		baseURL: base,
+		token:   t,
+		client: &http.Client{
+			Transport: tr,
+			Timeout:   faceTriggerTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+func (c *faceAdminClient) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	if c == nil {
+		return nil, errors.New("face sidecar is not configured")
+	}
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return c.client.Do(req)
+}
+
+func (c *faceAdminClient) Merge(ctx context.Context, sourceID, targetID string) (string, int, int, error) {
+	resp, err := c.do(ctx, http.MethodPost, "/admin/identities/merge", map[string]string{
+		"sourceId": sourceID,
+		"targetId": targetID,
+	})
+	if err != nil {
+		return "", 0, http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", 0, http.StatusNotFound, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, resp.StatusCode, fmt.Errorf("attest-face merge returned HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		PrimaryRef    string `json:"primaryRef"`
+		SnapshotCount int    `json:"snapshotCount"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", 0, http.StatusBadGateway, err
+	}
+	return out.PrimaryRef, out.SnapshotCount, http.StatusOK, nil
+}
+
+func (c *faceAdminClient) Delete(ctx context.Context, id string) (int, error) {
+	resp, err := c.do(ctx, http.MethodDelete, "/admin/identities/"+url.PathEscape(id), nil)
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, fmt.Errorf("attest-face delete returned HTTP %d", resp.StatusCode)
+}
+
+func (c *faceAdminClient) GetCrop(ctx context.Context, id, refID string) ([]byte, int, error) {
+	path := "/admin/crops/" + url.PathEscape(id)
+	if refID != "" {
+		path += "/" + url.PathEscape(refID)
+	}
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, faceAdminMaxCropSize+1))
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if len(data) > faceAdminMaxCropSize {
+		return nil, http.StatusBadGateway, errors.New("crop exceeded size cap")
+	}
+	return data, http.StatusOK, nil
+}
+
+func (c *faceAdminClient) ListRefs(ctx context.Context, id string) ([]faceCropRef, int, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/admin/identities/"+url.PathEscape(id)+"/refs", nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, nil
+	}
+	var out struct {
+		Refs []faceCropRef `json:"refs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if out.Refs == nil {
+		out.Refs = []faceCropRef{}
+	}
+	return out.Refs, http.StatusOK, nil
+}
+
+func (s *Server) createUnrecognizedFromFace(w http.ResponseWriter, r *http.Request, p Principal) {
+	if s.enroll.faceProducer == "" || p.ID != s.enroll.faceProducer {
+		fail(w, http.StatusForbidden, "only the configured face producer may create unrecognized identities")
+		return
+	}
+	var body struct {
+		Zone          string `json:"zone"`
+		CameraID      string `json:"cameraId"`
+		EventID       string `json:"eventId"`
+		ObservedAt    string `json:"observedAt"`
+		SnapshotRef   string `json:"snapshotRef"`
+		SnapshotCount int    `json:"snapshotCount"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	observedAt := s.now()
+	if ts := strings.TrimSpace(body.ObservedAt); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			observedAt = parsed
+		}
+	}
+	s.unknownMu.Lock()
+	if s.nextUnknown < 1 {
+		s.nextUnknown = 1
+	}
+	num := s.nextUnknown
+	s.nextUnknown++
+	s.unknownMu.Unlock()
+
+	label := fmt.Sprintf("Unknown #%d", num)
+	ident := s.registry.CreateUnrecognized(label, strings.TrimSpace(body.Zone), strings.TrimSpace(body.SnapshotRef), body.SnapshotCount, observedAt)
+	if err := s.rbac.SetRoles(ident.ID, []string{"unknown"}); err != nil {
+		s.registry.Delete(ident.ID)
+		fail(w, http.StatusInternalServerError, "could not assign default unknown group")
+		return
+	}
+	if !s.commit(w) {
+		return
+	}
+	reply(w, http.StatusCreated, map[string]any{
+		"id":          ident.ID,
+		"displayName": ident.DisplayName,
+		"status":      ident.Status,
+	})
+}
+
+func (s *Server) recordFaceSighting(w http.ResponseWriter, r *http.Request, p Principal) {
+	if s.enroll.faceProducer == "" || p.ID != s.enroll.faceProducer {
+		fail(w, http.StatusForbidden, "only the configured face producer may record sightings")
+		return
+	}
+	var body struct {
+		IdentityID    string `json:"identityId"`
+		Zone          string `json:"zone"`
+		CameraID      string `json:"cameraId"`
+		EventID       string `json:"eventId"`
+		ObservedAt    string `json:"observedAt"`
+		SnapshotRef   string `json:"snapshotRef"`
+		SnapshotCount int    `json:"snapshotCount"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	id := strings.TrimSpace(body.IdentityID)
+	if id == "" {
+		fail(w, http.StatusBadRequest, "identityId is required")
+		return
+	}
+	observedAt := s.now()
+	if ts := strings.TrimSpace(body.ObservedAt); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			observedAt = parsed
+		}
+	}
+	if !s.registry.RecordSighting(id, strings.TrimSpace(body.Zone), strings.TrimSpace(body.SnapshotRef), body.SnapshotCount, observedAt) {
+		fail(w, http.StatusNotFound, "no such identity")
+		return
+	}
+	if !s.commit(w) {
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"ok": true})
 }

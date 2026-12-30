@@ -209,5 +209,54 @@ class Attest:
     def post_evidence(self, payload: dict[str, Any]) -> None:
         self._post("/v1/evidence", payload)
 
+    def create_unrecognized(
+        self,
+        *,
+        zone: str = "",
+        camera_id: str = "",
+        event_id: str = "",
+        observed_at: datetime | None = None,
+        snapshot_ref: str = "",
+        snapshot_count: int = 0,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "zone": zone,
+            "cameraId": camera_id,
+            "eventId": event_id,
+            "observedAt": rfc3339(observed_at or datetime.now(timezone.utc)),
+        }
+        if snapshot_ref:
+            body["snapshotRef"] = snapshot_ref
+        if snapshot_count > 0:
+            body["snapshotCount"] = snapshot_count
+        status, reply = self._post("/v1/producers/face/unrecognized", body)
+        if status not in (200, 201) or not isinstance(reply, dict) or not reply.get("id"):
+            raise AttestError(status, "unexpected create_unrecognized response")
+        return reply
+
+    def report_sighting(
+        self,
+        identity_id: str,
+        *,
+        zone: str = "",
+        camera_id: str = "",
+        event_id: str = "",
+        observed_at: datetime | None = None,
+        snapshot_ref: str = "",
+        snapshot_count: int = 0,
+    ) -> None:
+        body: dict[str, Any] = {
+            "identityId": identity_id,
+            "zone": zone,
+            "cameraId": camera_id,
+            "eventId": event_id,
+            "observedAt": rfc3339(observed_at or datetime.now(timezone.utc)),
+        }
+        if snapshot_ref:
+            body["snapshotRef"] = snapshot_ref
+        if snapshot_count > 0:
+            body["snapshotCount"] = snapshot_count
+        self._post("/v1/producers/face/sightings", body)
+
     def retire_subject(self, key: str) -> None:
         self._post("/v1/retirements", {"subject": key})

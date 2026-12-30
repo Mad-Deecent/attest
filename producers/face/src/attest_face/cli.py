@@ -40,9 +40,10 @@ def cmd_enroll(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_forget(cfg: Config, a: argparse.Namespace) -> int:
+    from .blob_store import create_blob_store
     from .store import Store
 
-    ok = Store(cfg.data_dir).delete(a.identity)
+    ok = Store(cfg.data_dir).delete(a.identity, blob_store=create_blob_store(cfg.storage, cfg.data_dir))
     print(json.dumps({"identityId": a.identity, "deleted": ok}))
     return 0 if ok else 1
 
@@ -97,6 +98,7 @@ def _build_camera_sync(attest, static_cameras, snapshots, svc):  # type: ignore[
 
 
 def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
+    from .blob_store import create_blob_store
     from .models import EMBEDDING_MODEL
     from .pipeline import FaceProcessor
     from .server import TriggerService, serve
@@ -109,9 +111,21 @@ def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
         signal.signal(sig, lambda *_: stop_event.set())
 
     attest = cfg.attest()
+    blobs = create_blob_store(cfg.storage, cfg.data_dir)
     proc = FaceProcessor(
         _models(cfg), Store(cfg.data_dir), cfg.load_calibration(),
-        active_model=EMBEDDING_MODEL, attest=attest, ttl=cfg.ttl_seconds, min_score=cfg.min_score,
+        active_model=EMBEDDING_MODEL,
+        attest=attest,
+        blob_store=blobs,
+        ttl=cfg.ttl_seconds,
+        min_score=cfg.min_score,
+        cluster_unknowns=cfg.cluster_unknowns,
+        cluster_match_threshold=cfg.cluster_match_threshold,
+        min_cluster_face_px=cfg.min_cluster_face_px,
+        min_cluster_score=cfg.min_cluster_score,
+        max_refs_per_identity=cfg.max_refs_per_identity,
+        ref_dedupe_cosine=cfg.ref_dedupe_cosine,
+        ref_cooldown_seconds=cfg.ref_cooldown_seconds,
     )
     snapshots = AllowlistedSnapshotSource(cfg.cameras)
     sync_cb = None

@@ -424,7 +424,12 @@ func (s *Server) SyncDirectoryOnce(ctx context.Context) (dirSyncStats, error) {
 type dirUserView struct {
 	ID              string     `json:"id"`
 	IdentityID      string     `json:"identityId,omitempty"`
+	Status          string     `json:"status,omitempty"`
+	LocalProfile    bool       `json:"localProfile,omitempty"`
 	Email           string     `json:"email,omitempty"`
+	Phone           string     `json:"phone,omitempty"`
+	Relationship    string     `json:"relationship,omitempty"`
+	Notes           string     `json:"notes,omitempty"`
 	Username        string     `json:"username,omitempty"`
 	FirstName       string     `json:"firstName,omitempty"`
 	LastName        string     `json:"lastName,omitempty"`
@@ -433,6 +438,13 @@ type dirUserView struct {
 	Disabled        bool       `json:"disabled,omitempty"`
 	Enrolled        bool       `json:"enrolled"`
 	VoiceEnrolledAt *time.Time `json:"voiceEnrolledAt,omitempty"`
+	FaceEnrolledAt  *time.Time `json:"faceEnrolledAt,omitempty"`
+	FirstSeenAt     *time.Time `json:"firstSeenAt,omitempty"`
+	LastSeenAt      *time.Time `json:"lastSeenAt,omitempty"`
+	LastZone        string     `json:"lastZone,omitempty"`
+	SightingCount   int        `json:"sightingCount,omitempty"`
+	SnapshotRef     string     `json:"snapshotRef,omitempty"`
+	SnapshotCount   int        `json:"snapshotCount,omitempty"`
 	CreatedAt       *time.Time `json:"createdAt,omitempty"`
 	Issuer          string     `json:"issuer,omitempty"`
 	DelegationCount int        `json:"delegationCount"`
@@ -576,8 +588,25 @@ func (s *Server) buildDirectoryView(l *live) directoryView {
 			if ident, ok := identBySub[u.ID]; ok {
 				usedIdentIDs[ident.ID] = true
 				uv.IdentityID = ident.ID
-				uv.Enrolled = ident.VoiceEnrolledAt != nil
+				uv.Status = "known"
+				if ident.IsUnrecognized() {
+					uv.Status = "unrecognized"
+				}
+				if uv.Email == "" {
+					uv.Email = ident.Email
+				}
+				uv.Phone = ident.Phone
+				uv.Relationship = ident.Relationship
+				uv.Notes = ident.Notes
+				uv.Enrolled = ident.VoiceEnrolledAt != nil || ident.FaceEnrolledAt != nil
 				uv.VoiceEnrolledAt = ident.VoiceEnrolledAt
+				uv.FaceEnrolledAt = ident.FaceEnrolledAt
+				uv.FirstSeenAt = ident.FirstSeenAt
+				uv.LastSeenAt = ident.LastSeenAt
+				uv.LastZone = ident.LastZone
+				uv.SightingCount = ident.SightingCount
+				uv.SnapshotRef = ident.SnapshotRef
+				uv.SnapshotCount = ident.SnapshotCount
 				created := ident.CreatedAt
 				uv.CreatedAt = &created
 				uv.DelegationCount = delegCounts[ident.ID]
@@ -601,13 +630,30 @@ func (s *Server) buildDirectoryView(l *live) directoryView {
 			roles = []string{}
 		}
 		created := ident.CreatedAt
+		status := "known"
+		if ident.IsUnrecognized() {
+			status = "unrecognized"
+		}
 		users = append(users, dirUserView{
 			ID:              id,
 			IdentityID:      ident.ID,
+			Status:          status,
+			LocalProfile:    ident.Provider == nil && !ident.IsUnrecognized(),
+			Email:           ident.Email,
+			Phone:           ident.Phone,
+			Relationship:    ident.Relationship,
+			Notes:           ident.Notes,
 			DisplayName:     ident.DisplayName,
 			Groups:          roles,
-			Enrolled:        ident.VoiceEnrolledAt != nil,
+			Enrolled:        ident.VoiceEnrolledAt != nil || ident.FaceEnrolledAt != nil,
 			VoiceEnrolledAt: ident.VoiceEnrolledAt,
+			FaceEnrolledAt:  ident.FaceEnrolledAt,
+			FirstSeenAt:     ident.FirstSeenAt,
+			LastSeenAt:      ident.LastSeenAt,
+			LastZone:        ident.LastZone,
+			SightingCount:   ident.SightingCount,
+			SnapshotRef:     ident.SnapshotRef,
+			SnapshotCount:   ident.SnapshotCount,
 			CreatedAt:       &created,
 			Issuer:          subIssuer,
 			DelegationCount: delegCounts[ident.ID],
@@ -635,6 +681,7 @@ func (s *Server) buildDirectoryView(l *live) directoryView {
 
 	sysDesc := map[string]string{
 		adminRole: "Full console access to manage policy, integrations, and users.",
+		"unknown": "Automatically assigned to unrecognized people; deny-by-default unless bound in Policy.",
 	}
 	if l.oidc != nil {
 		r := l.oidc.cfg.withDefaults().Roles

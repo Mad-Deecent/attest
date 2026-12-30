@@ -178,6 +178,12 @@ func preparePolicy(p decision.Policy) (decision.Policy, error) {
 	if p.Agents == nil {
 		p.Agents = map[string][]string{}
 	}
+	if p.Roles == nil {
+		p.Roles = map[string][]string{}
+	}
+	if _, ok := p.Roles["unknown"]; !ok {
+		p.Roles["unknown"] = []string{}
+	}
 	return p, p.Validate()
 }
 

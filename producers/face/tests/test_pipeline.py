@@ -84,8 +84,8 @@ def test_process_snapshot_end_to_end(tmp_path):
         assert res0.faces_detected == 0 and res0.evidence_posted == 0
         assert fake.requests == []
 
-        # Empty store + 1 face: posts empty candidates ("unknown").
-        res1 = FaceProcessor(FakeFaceEngine([make_det()]), store, CAL, attest=attest).process_snapshot("cam-1", "living", "e1", jpg)
+        # Empty store + 1 face with clustering disabled: posts empty candidates ("unknown").
+        res1 = FaceProcessor(FakeFaceEngine([make_det()]), store, CAL, attest=attest, cluster_unknowns=False).process_snapshot("cam-1", "living", "e1", jpg)
         assert res1.faces_detected == 1 and res1.evidence_posted == 1
         assert fake.requests[-1][1]["modality"] == "face"
         assert fake.requests[-1][1]["subject"] == {"key": "face/cam-1/e1/0", "zone": "living"}

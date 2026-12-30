@@ -165,6 +165,7 @@ type Server struct {
 	streams           *streamManager
 	voiceCache        *voiceStreamCache
 	faceTrigger       *faceTriggerClient
+	faceAdmin         *faceAdminClient
 	dirTracker        *directoryTracker
 	secrets           *secretbox.Box
 	rbac              *decision.RBAC
@@ -176,6 +177,8 @@ type Server struct {
 	live              atomic.Pointer[live]
 	settingsMu         sync.Mutex
 	saveMu             sync.Mutex
+	unknownMu          sync.Mutex
+	nextUnknown        int
 	now                func() time.Time
 	onBeforeIngestLock func() // optional test barrier hook; nil in production
 }
@@ -248,6 +251,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		discoveryInterval: discInterval,
 		voiceCache:        newVoiceStreamCache(),
 		faceTrigger:       newFaceTriggerClient(cfg.BundledFaceTriggerURL, cfg.BundledFaceTriggerToken, now),
+		faceAdmin:         newFaceAdminClient(cfg.BundledFaceTriggerURL, cfg.BundledFaceTriggerToken),
 		dirTracker:        newDirectoryTracker(),
 		secrets:           box,
 		rbac:              decision.NewRBAC(seedRoles),
@@ -256,6 +260,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		console:           newConsoleSessions(),
 		bundledOry:        bundledOry,
 		data:              cfg.Data,
+		nextUnknown:       1,
 		now:               now,
 	}
 	s.streams = newStreamManager(s, cfg.StreamBackoff)
@@ -292,6 +297,7 @@ func (s *Server) Handler() http.Handler {
 	s.authRoutes(mux)
 	s.integrationRoutes(mux)
 	s.directoryRoutes(mux)
+	s.triageRoutes(mux)
 
 	// Admin endpoints take a bearer token or a console session, never the
 	// setup session.
@@ -316,6 +322,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/face-deletion-tickets/redeem", s.as(KindProducer, s.redeemFaceDeletionTicket))
 	mux.HandleFunc("GET /v1/producers/voice/streams", s.as(KindProducer, s.listVoiceStreams))
 	mux.HandleFunc("GET /v1/producers/face/cameras", s.as(KindProducer, s.listFaceCameras))
+	mux.HandleFunc("POST /v1/producers/face/unrecognized", s.as(KindProducer, s.createUnrecognizedFromFace))
+	mux.HandleFunc("POST /v1/producers/face/sightings", s.as(KindProducer, s.recordFaceSighting))
 
 	s.enrollRoutes(mux)
 
@@ -425,10 +433,18 @@ func (s *Server) putRoles(w http.ResponseWriter, r *http.Request, _ Principal) {
 
 func (s *Server) deleteIdentity(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
-	if !s.registry.Delete(id) {
+	ident, ok := s.registry.Get(id)
+	if !ok {
 		fail(w, http.StatusNotFound, "no such identity")
 		return
 	}
+	if s.faceAdmin != nil && (ident.FaceEnrolledAt != nil || ident.SnapshotRef != "") {
+		if status, err := s.faceAdmin.Delete(r.Context(), id); err != nil && status != http.StatusNotFound {
+			fail(w, http.StatusBadGateway, "could not delete face data from attest-face: "+err.Error())
+			return
+		}
+	}
+	s.registry.Delete(id)
 	s.fusion.RetireIdentity(id)
 	_ = s.rbac.SetRoles(id, nil)
 	s.delegations.RevokeIdentity(id, s.now())
