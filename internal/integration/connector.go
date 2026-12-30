@@ -92,6 +92,21 @@ type StreamResolver interface {
 	ResolveAudioStream(ctx context.Context, cfg ConnectionConfig, deviceID string) (AudioStreamInfo, error)
 }
 
+// SnapshotInfo holds the authenticated snapshot endpoint details for one
+// camera, passed only to an authenticated face producer over no-store responses.
+type SnapshotInfo struct {
+	URL                string
+	APIKey             string
+	APIKeyHeader       string
+	AllowSelfSignedTLS bool
+}
+
+// SnapshotResolver is an optional Connector capability for resolving a camera's
+// snapshot fetch URL and authentication header for an authenticated face producer.
+type SnapshotResolver interface {
+	ResolveSnapshot(ctx context.Context, cfg ConnectionConfig, deviceID string) (SnapshotInfo, error)
+}
+
 // ValidateAudioStreamURL validates an operator-supplied explicit audio stream
 // relay reference. Empty string is allowed (meaning auto-resolve via a
 // StreamResolver or unconfigured). Only non-secret rtsp:// relay URLs (no

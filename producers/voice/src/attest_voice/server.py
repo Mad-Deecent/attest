@@ -176,6 +176,9 @@ class EnrollService:
         return 201, reply
 
 
+ENROLL_PATHS = ("/enroll", "/voice-enroll")
+
+
 def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "attest-voice"
@@ -203,7 +206,7 @@ def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def do_OPTIONS(self) -> None:
-            if self.path != "/enroll":
+            if self.path not in ENROLL_PATHS:
                 return self._reply(404, {"error": "not found"})
             origin = self.headers.get("Origin")
             if not svc.cors_origin or origin != svc.cors_origin:
@@ -222,12 +225,12 @@ def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             if self.path == "/healthz":
                 return self._reply(204, None)
-            if self.path != "/enroll":
+            if self.path not in ENROLL_PATHS:
                 return self._reply(404, {"error": "not found"})
             self._reply(200, svc.requirements())
 
         def do_DELETE(self) -> None:
-            if self.path != "/enroll":
+            if self.path not in ENROLL_PATHS:
                 return self._reply(404, {"error": "not found"})
             ticket = self._ticket()
             if ticket is None:
@@ -235,7 +238,7 @@ def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
             self._reply(*svc.delete(ticket))
 
         def do_POST(self) -> None:
-            if self.path != "/enroll":
+            if self.path not in ENROLL_PATHS:
                 return self._reply(404, {"error": "not found"})
             ticket = self._ticket()
             if ticket is None:

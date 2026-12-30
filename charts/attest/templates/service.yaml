@@ -21,5 +21,17 @@ spec:
       targetPort: kratos-public
       protocol: TCP
     {{- end }}
+    {{- if .Values.producers.voice.bundled.enabled }}
+    - name: voice
+      port: {{ .Values.producers.voice.bundled.port }}
+      targetPort: voice
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.producers.face.bundled.enabled }}
+    - name: face
+      port: {{ .Values.producers.face.bundled.port }}
+      targetPort: face
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "attest.selectorLabels" . | nindent 4 }}

@@ -104,6 +104,9 @@ type enrollView struct {
 	VoiceURL   string
 	VoiceDone  string // the date in full, on the voice step
 	VoiceSaved string // the date in short, on the manage screen
+	FaceURL    string
+	FaceDone   string // the date in full, on the face step
+	FaceSaved  string // the date in short, on the manage screen
 	Prompts    []voicePrompt
 	Target     int
 	MinSeconds int
@@ -213,7 +216,7 @@ func (s *Server) writePage(w http.ResponseWriter, l *live, status int, v *enroll
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "+
-		"connect-src 'self'"+origin(v.VoiceURL)+"; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		"connect-src 'self'"+origin(v.VoiceURL)+origin(v.FaceURL)+"; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	w.WriteHeader(status)
 	if err := enrollTemplate.Execute(w, v); err != nil {
 		log.Printf("enroll: render: %v", err)
@@ -233,10 +236,15 @@ func (s *Server) signedInView(v *enrollView, l *live, ident identity.Identity, s
 		v.VoiceDone = day(*ident.VoiceEnrolledAt)
 		v.VoiceSaved = shortDay(*ident.VoiceEnrolledAt, now)
 	}
+	v.FaceURL = s.enroll.faceURL
+	if ident.FaceEnrolledAt != nil {
+		v.FaceDone = day(*ident.FaceEnrolledAt)
+		v.FaceSaved = shortDay(*ident.FaceEnrolledAt, now)
+	}
 	live := s.liveDelegations(ident.ID, "", now)
-	// Someone who has a voice on record or anything allowed has been here
-	// before, and starts from what they have.
-	returning := ident.VoiceEnrolledAt != nil || len(live) > 0
+	// Someone who has a voice or face on record or anything allowed has been
+	// here before, and starts from what they have.
+	returning := ident.VoiceEnrolledAt != nil || ident.FaceEnrolledAt != nil || len(live) > 0
 
 	switch step {
 	case "you", "voice", "choices", "done", "manage":

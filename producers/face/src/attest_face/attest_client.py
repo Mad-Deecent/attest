@@ -86,9 +86,14 @@ def read_secret(file: str = "", env: str = "") -> str:
 
 
 class AttestError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, reported: bool = False):
         super().__init__(f"attest {status}: {message}")
         self.status = status
+        self.reported = reported
+
+
+class RedeemUnavailable(Exception):
+    """Ticket redemption failed for a reason other than a bad ticket."""
 
 
 def rfc3339(t: datetime) -> str:
@@ -124,6 +129,31 @@ class Attest:
         self.creds = creds
         self.timeout = timeout
 
+    def _get(self, path: str) -> tuple[int, Any]:
+        for attempt in (0, 1):
+            req = urllib.request.Request(
+                self.base + path,
+                method="GET",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {self.creds.token()}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    raw = r.read()
+                    return r.status, (json.loads(raw) if raw else None)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0 and isinstance(self.creds, ClientCredentials):
+                    self.creds.invalidate()
+                    continue
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    raise AttestError(e.code, parsed["error"], reported=True) from None
+                raise AttestError(e.code, raw.decode(errors="replace")[:200]) from None
+        raise AssertionError("unreachable")
+
     def _post(self, path: str, body: dict[str, Any]) -> tuple[int, Any]:
         for attempt in (0, 1):
             req = urllib.request.Request(
@@ -141,8 +171,40 @@ class Attest:
                     self.creds.invalidate()
                     continue
                 raw = e.read()
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    raise AttestError(e.code, parsed["error"], reported=True) from None
                 raise AttestError(e.code, raw.decode(errors="replace")[:200]) from None
         raise AssertionError("unreachable")
+
+    def list_face_cameras(self) -> list[dict[str, Any]]:
+        status, body = self._get("/v1/producers/face/cameras")
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("cameras"), list):
+            raise AttestError(status, "unexpected face cameras response")
+        return list(body["cameras"])
+
+    def _redeem(self, path: str, ticket: str) -> str | None:
+        try:
+            status, body = self._post(path, {"ticket": ticket})
+        except AttestError as e:
+            if e.status == 404 and e.reported:
+                return None
+            raise RedeemUnavailable(f"POST {path}: {e}") from None
+        except ValueError as e:
+            raise RedeemUnavailable(f"POST {path}: unreadable reply ({e})") from None
+        ident = body.get("identityId") if isinstance(body, dict) else None
+        if status != 200 or not isinstance(ident, str) or not ident:
+            raise RedeemUnavailable(f"POST {path}: unexpected {status} reply without an identityId")
+        return ident
+
+    def redeem_face_ticket(self, ticket: str) -> str | None:
+        return self._redeem("/v1/face-enrollment-tickets/redeem", ticket)
+
+    def redeem_face_deletion_ticket(self, ticket: str) -> str | None:
+        return self._redeem("/v1/face-deletion-tickets/redeem", ticket)
 
     def post_evidence(self, payload: dict[str, Any]) -> None:
         self._post("/v1/evidence", payload)

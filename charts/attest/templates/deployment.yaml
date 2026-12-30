@@ -1,3 +1,6 @@
+{{- $voiceBundled := .Values.producers.voice.bundled.enabled -}}
+{{- $faceBundled := .Values.producers.face.bundled.enabled -}}
+{{- $anyProducerBundled := or $voiceBundled $faceBundled -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,13 +18,16 @@ spec:
       {{- include "attest.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- if or .Values.podAnnotations .Values.ory.bundled.enabled }}
+      {{- if or .Values.podAnnotations .Values.ory.bundled.enabled $anyProducerBundled }}
       annotations:
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- if .Values.ory.bundled.enabled }}
         checksum/ory-config: {{ include (print $.Template.BasePath "/ory-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if $anyProducerBundled }}
+        checksum/producers-config: {{ include (print $.Template.BasePath "/producers-configmap.yaml") . | sha256sum }}
         {{- end }}
       {{- end }}
       labels:
@@ -38,19 +44,20 @@ spec:
       automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- if .Values.ory.bundled.enabled }}
-      {{- $secretName := required "ory.bundled.existingSecret is required when ory.bundled.enabled=true" .Values.ory.bundled.existingSecret }}
-      {{- $hydraImg := printf "%s:%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
-      {{- if hasPrefix "sha256:" .Values.ory.bundled.hydra.image.tag }}
-      {{- $hydraImg = printf "%s@%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
-      {{- end }}
-      {{- $kratosImg := printf "%s:%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
-      {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
-      {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
-      {{- end }}
-      {{- $hydraSQLite := "sqlite:///var/lib/ory-hydra/db.sqlite?_fk=true&mode=rwc" }}
-      {{- $kratosSQLite := "sqlite:///var/lib/ory-kratos/db.sqlite?_fk=true&mode=rwc" }}
+      {{- if or .Values.ory.bundled.enabled $anyProducerBundled }}
       initContainers:
+        {{- if .Values.ory.bundled.enabled }}
+        {{- $secretName := required "ory.bundled.existingSecret is required when ory.bundled.enabled=true" .Values.ory.bundled.existingSecret }}
+        {{- $hydraImg := printf "%s:%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+        {{- if hasPrefix "sha256:" .Values.ory.bundled.hydra.image.tag }}
+        {{- $hydraImg = printf "%s@%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+        {{- end }}
+        {{- $kratosImg := printf "%s:%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+        {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
+        {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+        {{- end }}
+        {{- $hydraSQLite := "sqlite:///var/lib/ory-hydra/db.sqlite?_fk=true&mode=rwc" }}
+        {{- $kratosSQLite := "sqlite:///var/lib/ory-kratos/db.sqlite?_fk=true&mode=rwc" }}
         - name: ory-hydra-migrate
           image: {{ $hydraImg | quote }}
           imagePullPolicy: {{ .Values.ory.bundled.hydra.image.pullPolicy }}
@@ -113,6 +120,27 @@ spec:
             - name: ory-config
               mountPath: /etc/ory
               readOnly: true
+        {{- end }}
+        {{- if $anyProducerBundled }}
+        - name: bundled-producer-tokens
+          image: {{ include "attest.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "-init-bundled-tokens"
+            - "/run/attest-internal"
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: producer-tokens
+              mountPath: /run/attest-internal
+        {{- end }}
       {{- end }}
       containers:
         - name: attest
@@ -129,7 +157,7 @@ spec:
             {{- with .Values.attest.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.ory.bundled.enabled .Values.attest.secrets.existingSecret .Values.enroll.voiceUrl .Values.enroll.voiceProducer .Values.extraEnv }}
+          {{- if or .Values.ory.bundled.enabled .Values.attest.secrets.existingSecret .Values.enroll.voiceUrl .Values.enroll.voiceProducer .Values.enroll.faceUrl .Values.enroll.faceProducer $anyProducerBundled .Values.extraEnv }}
           env:
             {{- if .Values.attest.secrets.existingSecret }}
             - name: ATTEST_SECRETS_KEY
@@ -141,10 +169,34 @@ spec:
             {{- if .Values.enroll.voiceUrl }}
             - name: ATTEST_ENROLL_VOICE_URL
               value: {{ .Values.enroll.voiceUrl | quote }}
+            {{- else if $voiceBundled }}
+            - name: ATTEST_ENROLL_VOICE_URL
+              value: "/voice-enroll"
             {{- end }}
             {{- if .Values.enroll.voiceProducer }}
             - name: ATTEST_ENROLL_VOICE_PRODUCER
               value: {{ .Values.enroll.voiceProducer | quote }}
+            {{- end }}
+            {{- if $voiceBundled }}
+            - name: ATTEST_BUNDLED_VOICE_TOKEN_FILE
+              value: "/run/attest-internal/voice.token"
+            {{- end }}
+            {{- if .Values.enroll.faceUrl }}
+            - name: ATTEST_ENROLL_FACE_URL
+              value: {{ .Values.enroll.faceUrl | quote }}
+            {{- else if $faceBundled }}
+            - name: ATTEST_ENROLL_FACE_URL
+              value: "/face-enroll"
+            {{- end }}
+            {{- if .Values.enroll.faceProducer }}
+            - name: ATTEST_ENROLL_FACE_PRODUCER
+              value: {{ .Values.enroll.faceProducer | quote }}
+            {{- end }}
+            {{- if $faceBundled }}
+            - name: ATTEST_BUNDLED_FACE_TOKEN_FILE
+              value: "/run/attest-internal/face.token"
+            - name: ATTEST_BUNDLED_FACE_TRIGGER_URL
+              value: {{ printf "http://127.0.0.1:%v/trigger" .Values.producers.face.bundled.port | quote }}
             {{- end }}
             {{- if .Values.ory.bundled.enabled }}
             - name: ATTEST_ORY_HYDRA_PUBLIC_URL
@@ -189,6 +241,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: {{ .Values.persistence.mountPath }}
+            {{- if $anyProducerBundled }}
+            - name: producer-tokens
+              mountPath: /run/attest-internal
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -324,6 +381,111 @@ spec:
               mountPath: /etc/ory
               readOnly: true
         {{- end }}
+        {{- if $voiceBundled }}
+        {{- $vTag := .Values.producers.voice.bundled.image.tag | default .Chart.AppVersion | toString -}}
+        {{- $vImg := printf "%s:%s" .Values.producers.voice.bundled.image.repository $vTag -}}
+        {{- if hasPrefix "sha256:" $vTag -}}
+        {{- $vImg = printf "%s@%s" .Values.producers.voice.bundled.image.repository $vTag -}}
+        {{- end }}
+        - name: attest-voice
+          image: {{ $vImg | quote }}
+          imagePullPolicy: {{ .Values.producers.voice.bundled.image.pullPolicy }}
+          args:
+            - "-c"
+            - "/etc/attest-voice/voice.json"
+            - "serve"
+            - "--watch"
+          ports:
+            - name: voice
+              containerPort: {{ .Values.producers.voice.bundled.port }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: voice
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: voice
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: voice
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.producers.voice.bundled.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/attest-voice
+              subPath: voice
+            - name: producers-config
+              mountPath: /etc/attest-voice
+              readOnly: true
+            - name: producer-tokens
+              mountPath: /run/attest-internal
+              readOnly: true
+            - name: tmp-voice
+              mountPath: /tmp
+        {{- end }}
+        {{- if $faceBundled }}
+        {{- $fTag := .Values.producers.face.bundled.image.tag | default .Chart.AppVersion | toString -}}
+        {{- $fImg := printf "%s:%s" .Values.producers.face.bundled.image.repository $fTag -}}
+        {{- if hasPrefix "sha256:" $fTag -}}
+        {{- $fImg = printf "%s@%s" .Values.producers.face.bundled.image.repository $fTag -}}
+        {{- end }}
+        - name: attest-face
+          image: {{ $fImg | quote }}
+          imagePullPolicy: {{ .Values.producers.face.bundled.image.pullPolicy }}
+          args:
+            - "-c"
+            - "/etc/attest-face/face.json"
+            - "serve"
+          ports:
+            - name: face
+              containerPort: {{ .Values.producers.face.bundled.port }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: face
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: face
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: face
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.producers.face.bundled.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/attest-face
+              subPath: face
+            - name: producers-config
+              mountPath: /etc/attest-face
+              readOnly: true
+            - name: producer-tokens
+              mountPath: /run/attest-internal
+              readOnly: true
+            - name: tmp-face
+              mountPath: /tmp
+        {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -336,6 +498,23 @@ spec:
         - name: ory-config
           configMap:
             name: {{ include "attest.fullname" . }}-ory-config
+        {{- end }}
+        {{- if $anyProducerBundled }}
+        - name: producers-config
+          configMap:
+            name: {{ include "attest.fullname" . }}-producers-config
+        - name: producer-tokens
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- end }}
+        {{- if $voiceBundled }}
+        - name: tmp-voice
+          emptyDir: {}
+        {{- end }}
+        {{- if $faceBundled }}
+        - name: tmp-face
+          emptyDir: {}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

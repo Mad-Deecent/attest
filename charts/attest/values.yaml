@@ -78,10 +78,49 @@ attest:
     key: secretsKey
   extraArgs: []
 
-# Optional self-service voice enrollment wiring (points browsers to attest-voice /enroll).
+# Optional self-service enrollment wiring (used for external/non-bundled producers).
 enroll:
   voiceUrl: ""
   voiceProducer: ""
+  faceUrl: ""
+  faceProducer: ""
+
+# Optional bundled CPU-only perception producer sidecars (zero manual config,
+# pod-ephemeral RAM tokens, baked permissive ONNX models, same-origin /voice-enroll
+# and /face-enroll routes). See docs/adr/0009-bundled-voice-and-face-producers.md.
+producers:
+  voice:
+    bundled:
+      enabled: false
+      publicUrl: ""
+      image:
+        repository: ghcr.io/mad-deecent/attest-voice
+        tag: ""
+        pullPolicy: IfNotPresent
+      port: 8431
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+  face:
+    bundled:
+      enabled: false
+      publicUrl: ""
+      image:
+        repository: ghcr.io/mad-deecent/attest-face
+        tag: ""
+        pullPolicy: IfNotPresent
+      port: 8432
+      resources:
+        requests:
+          cpu: 50m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
 
 extraEnv: []
 extraVolumes: []

@@ -28,6 +28,8 @@ class StreamConfig:
 class Config:
     attest_url: str = "http://localhost:8420"
     token: str = ""
+    token_file: str = ""
+    token_env: str = ""
     oidc: dict[str, Any] = field(default_factory=dict)
     zone: str = ""
     ttl_seconds: float = 60.0
@@ -72,6 +74,8 @@ class Config:
         return Config(
             attest_url=a.get("url", base.attest_url),
             token=a.get("token", ""),
+            token_file=str(a.get("tokenFile", "")),
+            token_env=str(a.get("tokenEnv", "")),
             oidc=a.get("oidc", {}),
             zone=d.get("zone", ""),
             ttl_seconds=float(d.get("ttlSeconds", base.ttl_seconds)),
@@ -113,9 +117,11 @@ class Config:
             o = self.oidc
             secret = read_secret(o.get("secretFile", ""), o.get("secretEnv", ""))
             return ClientCredentials(o["issuer"], o["clientId"], secret, scope=o.get("scope", ""), audience=o.get("audience", ""))
+        if self.token_file or self.token_env:
+            return StaticToken(read_secret(self.token_file, self.token_env))
         if self.token:
             return StaticToken(self.token)
-        raise ValueError("config: attest.token or attest.oidc is required")
+        raise ValueError("config: attest.token, attest.tokenFile, attest.tokenEnv, or attest.oidc is required")
 
     def attest(self) -> Attest:
         return Attest(self.attest_url, self.credentials())

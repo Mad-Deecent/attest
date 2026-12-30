@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,16 +65,29 @@ class AllowlistedSnapshotSource:
             u = urllib.parse.urlsplit(t.snapshot_url)
             if u.scheme not in ("http", "https") or not u.hostname:
                 raise ValueError(f"camera {cam_id}: snapshotUrl must be an http(s) URL")
+        self._lock = threading.Lock()
         self.cameras = dict(cameras)
         self.timeout = timeout
         self.max_bytes = max_bytes
 
+    def update_cameras(self, cameras: dict[str, CameraTarget]) -> None:
+        validated: dict[str, CameraTarget] = {}
+        for cam_id, t in cameras.items():
+            u = urllib.parse.urlsplit(t.snapshot_url)
+            if u.scheme not in ("http", "https") or not u.hostname:
+                continue
+            validated[cam_id] = t
+        with self._lock:
+            self.cameras = validated
+
     def zone_for(self, camera_id: str) -> str | None:
-        t = self.cameras.get(camera_id)
+        with self._lock:
+            t = self.cameras.get(camera_id)
         return t.zone if t else None
 
     def fetch(self, camera_id: str) -> bytes:
-        target = self.cameras.get(camera_id)
+        with self._lock:
+            target = self.cameras.get(camera_id)
         if target is None:
             raise UnknownCameraError(f"camera {camera_id!r} is not configured")
 

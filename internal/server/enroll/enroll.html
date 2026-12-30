@@ -313,6 +313,38 @@
     </section>
     {{- end}}
 
+    {{- if .FaceURL}}
+    <section aria-labelledby="face-h" class="block">
+      <h2 id="face-h">Face</h2>
+      <div class="voice-row">
+        <div>
+          {{- if .FaceSaved}}
+          <p class="strong">Saved {{.FaceSaved}}</p>
+          <p class="fine">Held by the face service</p>
+          {{- else}}
+          <p class="strong">Not enrolled</p>
+          <p class="fine">Upload a clear front-facing photo to enable local CPU face recognition</p>
+          {{- end}}
+        </div>
+        <label class="button" for="face-file">{{if .FaceSaved}}Replace photo{{else}}Add photo{{end}}</label>
+      </div>
+      <div id="face-enroll" class="forget" data-face-url="{{.FaceURL}}" data-csrf="{{.CSRF}}">
+        <input type="file" id="face-file" accept="image/jpeg,image/png,image/webp" capture="user" hidden>
+        <p id="face-status" class="voice-status" role="status" aria-live="polite"></p>
+        {{- if .FaceSaved}}
+        <button type="button" id="face-forget-ask" class="link danger">Delete my face</button>
+        <div id="face-forget-confirm" class="forget-confirm" hidden>
+          <p>Delete your face? The face service deletes what it holds, and cameras stop recognizing your face locally. You can upload a photo again later.</p>
+          <div class="inline-actions">
+            <button type="button" id="face-forget-yes" class="danger-solid">Delete my face</button>
+            <button type="button" id="face-forget-no" class="link">Keep it</button>
+          </div>
+        </div>
+        {{- end}}
+      </div>
+    </section>
+    {{- end}}
+
     {{- range .May}}
     <section class="block" aria-label="What {{.Name}} may do">
       <h2>{{.Name}} may</h2>
