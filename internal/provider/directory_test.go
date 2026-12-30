@@ -449,6 +449,7 @@ func TestKeycloakDirectoryList404AndNullFailClosed(t *testing.T) {
 				label += " (page 2)"
 			}
 			t.Run(label, func(t *testing.T) {
+				hitFailPath := false
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token") {
 						_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
@@ -459,6 +460,7 @@ func TestKeycloakDirectoryList404AndNullFailClosed(t *testing.T) {
 							_ = json.NewEncoder(w).Encode(makeBatch("p1"))
 							return
 						}
+						hitFailPath = true
 						if ep.returnNull {
 							_, _ = w.Write([]byte("null"))
 							return
@@ -475,6 +477,8 @@ func TestKeycloakDirectoryList404AndNullFailClosed(t *testing.T) {
 						} else {
 							_ = json.NewEncoder(w).Encode([]map[string]any{})
 						}
+					case "/admin/realms/home/roles/resident/users":
+						_ = json.NewEncoder(w).Encode([]map[string]any{})
 					case "/admin/realms/home/users":
 						_ = json.NewEncoder(w).Encode([]map[string]any{})
 					default:
@@ -488,6 +492,9 @@ func TestKeycloakDirectoryList404AndNullFailClosed(t *testing.T) {
 					SyncAllGroups: ep.syncAll, SelectedGroups: ep.selectedGroups, Client: srv.Client(),
 				}
 				_, err := kd.Snapshot(context.Background())
+				if !hitFailPath {
+					t.Fatalf("expected Snapshot to hit failing endpoint %s on %s", ep.failPath, label)
+				}
 				if err == nil {
 					t.Fatalf("expected Snapshot to fail closed on %s", label)
 				}

@@ -275,6 +275,9 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   await page.locator('input[data-ug-check="attest-admin"]').uncheck();
   await page.getByRole('button', { name: 'Save groups' }).click();
   await expect(page.getByText(/last active administrator/i)).toBeVisible();
+  // Chromium logs the intentional 409 Conflict from the last-admin guard as a console resource error.
+  expect(consoleErrors).toEqual(['Failed to load resource: the server responded with a status of 409 (Conflict)']);
+  consoleErrors.length = 0;
 
   // Select Maya Lin -> add agent grant -> revoke it -> reset password -> revoke sessions -> delete user.
   await page.locator('[data-sel-user]', { hasText: 'Maya Lin' }).click();
