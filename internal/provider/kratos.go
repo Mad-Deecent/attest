@@ -137,7 +137,8 @@ func (k KratosAdmin) GetIdentity(ctx context.Context, id string) (KratosIdentity
 }
 
 // DeleteSessions revokes all active Kratos sessions for an identity via
-// DELETE /admin/identities/{id}/sessions. Treats 404 as already signed out.
+// DELETE /admin/identities/{id}/sessions. Fails closed on 404 or any non-2xx
+// so a misconfigured admin URL never reports silent logout success.
 func (k KratosAdmin) DeleteSessions(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return inputf("kratos identity id is required")
@@ -158,7 +159,7 @@ func (k KratosAdmin) DeleteSessions(ctx context.Context, id string) error {
 	if redirected(resp.StatusCode) {
 		return fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, resp.StatusCode)
 	}
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
 		return nil
 	}
 	return fmt.Errorf("ory kratos admin at %s: delete sessions status %d", baseURL.Host, resp.StatusCode)

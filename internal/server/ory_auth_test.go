@@ -389,7 +389,7 @@ func TestOryAuthLoginFlowAndCookieIsolation(t *testing.T) {
 
 func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	f := newFakeOryAuth(t)
-	_, client, base := newOryAuthServer(t, f)
+	srv, client, base := newOryAuthServer(t, f)
 
 	// 1. Open two concurrent consent tabs (cc-1 and cc-2) and confirm independent CSRF cookies.
 	resp1, err := client.Get(base + "/auth/consent?consent_challenge=cc-1")
@@ -565,24 +565,77 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 		t.Fatalf("expected logout reject 303, got %d reject=%q", resp.StatusCode, rej)
 	}
 
-	// Kratos session deletion failure fails closed (502) with zero Hydra logout accepts.
-	loFailResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-fail")
+	// Kratos session deletion 500 and 404 fail closed (502) with 1 delete attempt and zero Hydra accepts.
+	for _, st := range []int{http.StatusInternalServerError, http.StatusNotFound} {
+		loFailResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-fail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loFailResp.Body.Close()
+		loFailCookie, loFailRaw := mustCSRFCookie(t, loFailResp, "lo-fail")
+		f.mu.Lock()
+		f.deleteStatus = st
+		mutBefore, delBefore = f.hydraMutations, f.deleteCalls
+		f.mu.Unlock()
+		resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loFailRaw}, "challenge": {"lo-fail"}, "action": {"accept"}}, loFailCookie)
+		f.mu.Lock()
+		mutAfter, delAfter = f.hydraMutations, f.deleteCalls
+		f.deleteStatus = 0
+		f.mu.Unlock()
+		if resp.StatusCode != http.StatusBadGateway || delAfter-delBefore != 1 || mutAfter != mutBefore {
+			t.Fatalf("expected Kratos delete %d -> 502 with 1 delete and 0 hydra accepts, got %d dels=%d muts=%d->%d", st, resp.StatusCode, delAfter-delBefore, mutBefore, mutAfter)
+		}
+	}
+
+	// Empty logout subject fails closed (502) with zero delete attempts and zero Hydra accepts.
+	loEmptyResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-empty")
 	if err != nil {
 		t.Fatal(err)
 	}
-	loFailResp.Body.Close()
-	loFailCookie, loFailRaw := mustCSRFCookie(t, loFailResp, "lo-fail")
+	loEmptyResp.Body.Close()
+	loEmptyCookie, loEmptyRaw := mustCSRFCookie(t, loEmptyResp, "lo-empty")
 	f.mu.Lock()
-	f.deleteStatus = http.StatusInternalServerError
-	mutBefore = f.hydraMutations
+	savedSubj := f.loginSubject
+	f.loginSubject = ""
+	mutBefore, delBefore = f.hydraMutations, f.deleteCalls
 	f.mu.Unlock()
-	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loFailRaw}, "challenge": {"lo-fail"}, "action": {"accept"}}, loFailCookie)
+	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loEmptyRaw}, "challenge": {"lo-empty"}, "action": {"accept"}}, loEmptyCookie)
 	f.mu.Lock()
-	mutAfter = f.hydraMutations
-	f.deleteStatus = 0
+	f.loginSubject = savedSubj
+	mutAfter, delAfter = f.hydraMutations, f.deleteCalls
 	f.mu.Unlock()
-	if resp.StatusCode != http.StatusBadGateway || mutAfter != mutBefore {
-		t.Fatalf("expected Kratos delete 500 -> 502 with 0 hydra accepts, got %d mutations=%d->%d", resp.StatusCode, mutBefore, mutAfter)
+	if resp.StatusCode != http.StatusBadGateway || delAfter != delBefore || mutAfter != mutBefore {
+		t.Fatalf("expected empty logout subject -> 502 with 0 side effects, got %d dels=%d->%d muts=%d->%d", resp.StatusCode, delBefore, delAfter, mutBefore, mutAfter)
+	}
+
+	// Missing KratosAdminURL fails closed (502) on logout accept with zero Hydra accepts.
+	loNoAdminResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-noadmin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loNoAdminResp.Body.Close()
+	loNoAdminCookie, loNoAdminRaw := mustCSRFCookie(t, loNoAdminResp, "lo-noadmin")
+	origLive := srv.cur()
+	noAdminSt := origLive.settings
+	noAdminOIDC := *noAdminSt.OIDC
+	noAdminOIDC.KratosAdminURL = ""
+	noAdminSt.OIDC = &noAdminOIDC
+	noAdminLive, err := srv.build(noAdminSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAdminLive.public = origLive.public
+	srv.live.Store(noAdminLive)
+	f.mu.Lock()
+	mutBefore, delBefore = f.hydraMutations, f.deleteCalls
+	f.mu.Unlock()
+	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loNoAdminRaw}, "challenge": {"lo-noadmin"}, "action": {"accept"}}, loNoAdminCookie)
+	srv.live.Store(origLive)
+	f.mu.Lock()
+	mutAfter, delAfter = f.hydraMutations, f.deleteCalls
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusBadGateway || delAfter != delBefore || mutAfter != mutBefore {
+		t.Fatalf("expected missing kratosAdminUrl -> 502 with 0 side effects, got %d dels=%d->%d muts=%d->%d", resp.StatusCode, delBefore, delAfter, mutBefore, mutAfter)
 	}
 
 	loResp2, err := client.Get(base + "/auth/logout?logout_challenge=lo-2")
