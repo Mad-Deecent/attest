@@ -106,6 +106,19 @@ func (c *consoleSessions) end(id string) {
 	delete(c.byID, id)
 }
 
+func (c *consoleSessions) endBySubject(subject string) {
+	if subject == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, s := range c.byID {
+		if s.subject == subject {
+			delete(c.byID, id)
+		}
+	}
+}
+
 // consoleSession is the request's live console session, if any.
 func (s *Server) consoleSession(r *http.Request) (string, adminSession, bool) {
 	c, err := r.Cookie(consoleCookie)

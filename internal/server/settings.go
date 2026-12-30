@@ -16,7 +16,6 @@ import (
 
 	"github.com/mad-deecent/attest/internal/assurance"
 	"github.com/mad-deecent/attest/internal/decision"
-	"github.com/mad-deecent/attest/internal/identity"
 	"github.com/mad-deecent/attest/internal/integration"
 	"github.com/mad-deecent/attest/internal/provider"
 )
@@ -32,6 +31,7 @@ type Settings struct {
 	// Provider says how the connection was made: keycloak, ory, oidc, or config.
 	Provider     string                    `json:"provider,omitempty"`
 	OIDC         *OIDCConfig               `json:"oidc,omitempty"`
+	Directory    *DirectoryConfig          `json:"directory,omitempty"`
 	Policy       decision.Policy           `json:"policy"`
 	Integrations []integration.Integration `json:"integrations,omitempty"`
 	// Seeds are digests of the config-file values last applied, per field.
@@ -578,12 +578,21 @@ func (s *Server) connectProvider(w http.ResponseWriter, r *http.Request, p Princ
 		if rolesClaim == "" {
 			rolesClaim = res.RolesClaim
 		}
+		prevIssuer := ""
+		prevKind := st.Provider
+		if st.OIDC != nil {
+			prevIssuer = strings.TrimRight(st.OIDC.Issuer, "/")
+		}
 		st.Provider = body.Kind
 		st.OIDC = &OIDCConfig{
 			Issuer: res.Issuer, ClientID: res.ClientID,
 			Audience: body.Audience, RolesClaim: rolesClaim, Roles: body.Roles,
 			HydraAdminURL: res.HydraAdminURL, KratosAdminURL: res.KratosAdminURL,
 			KratosPublicURL: res.KratosPublicURL,
+		}
+		if prevKind != body.Kind || prevIssuer != strings.TrimRight(res.Issuer, "/") {
+			st.Directory = nil
+			s.dirTracker.Reset()
 		}
 		return nil
 	})
@@ -595,79 +604,28 @@ func (s *Server) connectProvider(w http.ResponseWriter, r *http.Request, p Princ
 }
 
 // syncProviderGroups pulls identities and admin-managed metadata_public.groups
-// from Ory Kratos Admin and reconciles linked attest identities and RBAC roles.
+// from the configured directory and reconciles linked attest identities and RBAC roles.
 func (s *Server) syncProviderGroups(w http.ResponseWriter, r *http.Request, _ Principal) {
 	if s.data == "" {
 		fail(w, errNoData.status, errNoData.msg)
 		return
 	}
-	l := s.cur()
-	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
-		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	identities, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).ListIdentities(ctx, 20)
+	stats, err := s.SyncDirectoryOnce(ctx)
 	if err != nil {
+		if errors.Is(err, errNoDirectory) {
+			fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
+			return
+		}
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
-
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	l = s.cur()
-	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
-		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
-		return
-	}
-	now := s.now()
-	issuer := l.oidc.cfg.Issuer
-	existingBySub := map[string]identity.Identity{}
-	for _, ident := range s.registry.List() {
-		if ident.Provider != nil && ident.Provider.Issuer == issuer {
-			existingBySub[ident.Provider.Subject] = ident
-		}
-	}
-
-	var synced, linked, updated, rolesUpdated int
-	for _, ki := range identities {
-		kept := l.filterPolicyRoles(ki.Groups)
-		prevIdent, alreadyLinked := existingBySub[ki.ID]
-		if !alreadyLinked && len(kept) == 0 {
-			continue
-		}
-		ident, err := s.registry.Link(identity.Provider{Issuer: issuer, Subject: ki.ID}, ki.DisplayName, now)
-		if err != nil {
-			fail(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		synced++
-		if !alreadyLinked {
-			linked++
-		} else if prevIdent.DisplayName != ki.DisplayName {
-			updated++
-		}
-		prevRoles := slices.Clone(s.rbac.Roles(ident.ID))
-		slices.Sort(prevRoles)
-		if !slices.Equal(prevRoles, kept) {
-			if err := s.rbac.SetRoles(ident.ID, kept); err != nil {
-				fail(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			rolesUpdated++
-		}
-	}
-	if err := s.save(); err != nil {
-		log.Printf("save state: %v", err)
-		fail(w, http.StatusInternalServerError, errNotSaved.Error())
-		return
-	}
 	reply(w, http.StatusOK, map[string]any{
-		"synced":       synced,
-		"linked":       linked,
-		"updated":      updated,
-		"rolesUpdated": rolesUpdated,
-		"checkedAt":    now,
+		"synced":       stats.Synced,
+		"linked":       stats.Linked,
+		"updated":      stats.Updated,
+		"rolesUpdated": stats.RolesUpdated,
+		"checkedAt":    stats.CheckedAt,
 	})
 }

@@ -156,6 +156,7 @@ type Server struct {
 	connectors        *integration.ConnectorRegistry
 	discovery         *integration.DiscoveryTracker
 	discoveryInterval time.Duration
+	dirTracker        *directoryTracker
 	secrets           *secretbox.Box
 	rbac              *decision.RBAC
 	enroll            *enrollment
@@ -235,6 +236,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		connectors:        connectors,
 		discovery:         integration.NewDiscoveryTracker(),
 		discoveryInterval: discInterval,
+		dirTracker:        newDirectoryTracker(),
 		secrets:           box,
 		rbac:              decision.NewRBAC(seedRoles),
 		enroll:            newEnrollment(cfg.Enroll),
@@ -276,6 +278,7 @@ func (s *Server) Handler() http.Handler {
 	s.consoleRoutes(mux)
 	s.authRoutes(mux)
 	s.integrationRoutes(mux)
+	s.directoryRoutes(mux)
 
 	// Admin endpoints take a bearer token or a console session, never the
 	// setup session.

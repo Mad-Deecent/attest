@@ -156,7 +156,7 @@ function providerDetail() {
     </dl></details>
     ${st.syncMsg ? html`<p class="consequence ok">${st.syncMsg}</p>` : ''}
     ${st.syncError ? problem(st.syncError) : ''}
-    <div class="acts">${p.kratosAdminUrl ? html`<button class="btn" type="button" data-sync ${st.syncing ? raw('aria-busy="true" disabled') : ''}>${st.syncing ? 'Syncing…' : 'Sync Kratos groups'}</button>` : ''}<button class="btn" type="button" data-edit="provider">Connect again…</button></div>`;
+    <div class="acts"><a class="btn" href="${href('identities')}">Manage identities &amp; groups</a>${p.kratosAdminUrl ? html`<button class="btn" type="button" data-sync ${st.syncing ? raw('aria-busy="true" disabled') : ''}>${st.syncing ? 'Syncing…' : 'Sync directory now'}</button>` : ''}<button class="btn" type="button" data-edit="provider">Connect again…</button></div>`;
 }
 
 function providerEdit() {
