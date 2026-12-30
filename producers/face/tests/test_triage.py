@@ -439,6 +439,60 @@ def test_abandoned_tmp_recovery_and_delete_intent_before_unlink(tmp_path: Path, 
     assert list(tmp_path.glob(".faceprints-*.tmp")) == []
 
 
+def test_tmp_unlink_permission_error_owner_authority_and_deleting_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    orig_delete = blobs.delete
+
+    # 1. PermissionError when unlinking .faceprints-*.tmp during delete() MUST propagate.
+    store.put("P", v1, "m")
+    stuck_tmp = tmp_path / ".faceprints-stuck.tmp"
+    stuck_tmp.write_text('{"embedding":[1,0]}')
+    orig_unlink = Path.unlink
+    def _deny_stuck(self: Path, missing_ok: bool = False) -> None:
+        if self == stuck_tmp:
+            raise PermissionError("denied")
+        orig_unlink(self, missing_ok=missing_ok)
+    monkeypatch.setattr(Path, "unlink", _deny_stuck)
+    with pytest.raises(PermissionError, match="denied"):
+        store.delete("P", blob_store=blobs)
+    assert stuck_tmp.exists()
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    assert Store(tmp_path).delete("P", blob_store=blobs) is True
+    assert not stuck_tmp.exists()
+
+    # 2. Retired source A cannot clear B's deletion journal entry for transferred A/<ref>.jpg.
+    a_ref, _, _ = store.add_sample("AA", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert a_ref
+    store.merge("AA", "BB", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("fail transferred")) if k == f"AA/{a_ref}.jpg" else orig_delete(k))
+    with pytest.raises(OSError, match="fail transferred"):
+        store.delete("BB", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    # Deleting retired AA must return False and leave BB's pending delete intact!
+    assert Store(tmp_path).delete("AA", blob_store=blobs) is False
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        Store(tmp_path).merge("BB", "CC", blob_store=blobs)
+    assert Store(tmp_path).delete("BB", blob_store=blobs) is True
+
+    # 3. Partial cleanup where only reason="evict" remains still keeps identity in meta["deleting"] blocking merges.
+    x_ref, _, _ = store.add_sample("XX", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert x_ref
+    store.merge("XX", "YY", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("evict stuck")) if k == f"XX/{x_ref}.jpg" else orig_delete(k))
+    store.add_sample("YY", v1, "m", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
+    with pytest.raises(OSError, match="evict stuck"):
+        store.delete("YY", blob_store=blobs)
+    env = json.loads(store.path.read_text())
+    assert "YY" in env["deleting"]
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        Store(tmp_path).merge("YY", "ZZ", blob_store=blobs)
+    assert Store(tmp_path).delete("YY", blob_store=blobs) is True
+    assert "YY" not in json.loads(store.path.read_text())["deleting"]
+
+
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")

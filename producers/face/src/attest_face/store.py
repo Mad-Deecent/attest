@@ -185,10 +185,11 @@ class Store:
             prints = dict(data["prints"])
             merges = dict(data["merges"]) if isinstance(data.get("merges"), dict) else {}
             pending = list(data["pendingDeletes"]) if isinstance(data.get("pendingDeletes"), list) else []
-            return prints, {"merges": merges, "pendingDeletes": pending}
+            deleting = list(data["deleting"]) if isinstance(data.get("deleting"), list) else []
+            return prints, {"merges": merges, "pendingDeletes": pending, "deleting": deleting}
         # Legacy v1 flat dict compatibility.
         prints = {k: v for k, v in data.items() if k != "__meta__" and isinstance(v, dict) and "embedding" in v}
-        return prints, {"merges": {}, "pendingDeletes": []}
+        return prints, {"merges": {}, "pendingDeletes": [], "deleting": []}
 
     def _compose(self, prints: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -196,12 +197,14 @@ class Store:
             "prints": prints,
             "merges": meta.get("merges") or {},
             "pendingDeletes": meta.get("pendingDeletes") or [],
+            "deleting": meta.get("deleting") or [],
         }
 
-    def _cleanup_tmp_files(self, blob_store: BlobStore | None = None) -> None:
+    def _cleanup_tmp_files(self, blob_store: BlobStore | None = None, *, strict: bool = False) -> None:
         """Remove abandoned ``.faceprints-*.tmp`` (and ``.crop-*.tmp``) files.
 
         Must be called while holding ``self._lock`` and ``self._file_lock()``.
+        When ``strict`` is true (during ``delete``), unlink errors propagate.
         """
         if self.dir.exists():
             for p in self.dir.glob(".faceprints-*.tmp"):
@@ -209,7 +212,8 @@ class Store:
                     try:
                         p.unlink()
                     except OSError:
-                        pass
+                        if strict:
+                            raise
         if blob_store is not None:
             cleanup = getattr(blob_store, "cleanup_tmp", None)
             if callable(cleanup):
@@ -301,6 +305,8 @@ class Store:
             meta["pendingDeletes"].append({"kind": "prefix", "value": prefix, "owner": owner, "reason": reason})
 
     def _has_pending_delete(self, meta: dict[str, Any], identity: str) -> bool:
+        if identity in (meta.get("deleting") or []):
+            return True
         return any(
             p.get("owner") == identity and p.get("reason") == "delete"
             for p in meta["pendingDeletes"]
@@ -616,26 +622,34 @@ class Store:
     def delete(self, identity: str, *, blob_store: BlobStore | None = None) -> bool:
         _check_identity_id(identity)
         with self._lock, self._file_lock():
-            self._cleanup_tmp_files(blob_store)
+            self._cleanup_tmp_files(blob_store, strict=True)
             prints, meta = self._split(self._read())
             raw = prints.get(identity)
             raw_keys = [str(r.get("blobKey", "")) for r in (raw or {}).get("refs", []) if r.get("blobKey")]
             raw_key_set = set(raw_keys)
+            deleting: list[str] = list(meta.get("deleting") or [])
 
             def _is_mine(p: dict[str, Any]) -> bool:
+                owner = p.get("owner")
+                # Explicit journal ownership is authoritative so a retired source
+                # can never clear a live target's deletion journal via key prefix.
+                if owner is not None and owner != "":
+                    return owner == identity
                 val = str(p.get("value", ""))
                 return (
-                    p.get("owner") == identity
-                    or val == identity
+                    val == identity
                     or val.startswith(f"{identity}/")
                     or val in raw_key_set
                 )
 
-            has_pending = any(_is_mine(p) for p in meta["pendingDeletes"])
+            has_pending = (identity in deleting) or any(_is_mine(p) for p in meta["pendingDeletes"])
             if raw is None and not has_pending:
                 return False
 
             if blob_store is not None:
+                if identity not in deleting:
+                    deleting.append(identity)
+                    meta["deleting"] = deleting
                 if raw is not None:
                     other_keys = {
                         str(r.get("blobKey", ""))
@@ -649,9 +663,9 @@ class Store:
                     if other_keys and any(k.startswith(f"{identity}/") for k in other_keys):
                         sweep_prefix = ""
                     self._enqueue_pending(meta, keys, owner=identity, prefix=sweep_prefix, reason="delete")
-                    # Persist deletion intent BEFORE unlinking any blob so SIGKILL
-                    # mid-delete leaves a durable marker that blocks merges.
-                    self._write(self._compose(prints, meta))
+                # Persist durable identity-level deletion marker BEFORE unlinking any blob
+                # so partial cleanup or SIGKILL always blocks merges until fully drained.
+                self._write(self._compose(prints, meta))
                 _, err = self._drain_pending_for(blob_store, meta, _is_mine)
                 if err is not None:
                     self._write(self._compose(prints, meta))
@@ -659,6 +673,7 @@ class Store:
 
             if raw is not None:
                 del prints[identity]
+            meta["deleting"] = [d for d in deleting if d != identity]
             self._write(self._compose(prints, meta))
             return True
 
