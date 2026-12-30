@@ -126,7 +126,7 @@ export function form(st, ctx) {
       <div class="wiz-kv"><span>Web origins</span>${copyChip(origin)}</div>
     `)}
     ${wizStep(st, 'kc-oidc-3', 3, 'Enforce PKCE (S256)', html`
-      <p class="wiz-note"><b>Keycloak 26.3+:</b> Open <b>Settings → Capability config</b>, toggle <b>Require PKCE</b> <b>ON</b>, set <b>PKCE Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
+      <p class="wiz-note"><b>Keycloak 26.3+:</b> Open <b>Settings → Capability config</b>, enable <b>Require PKCE</b> if present, set <b>PKCE Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
       <p class="wiz-note"><b>Keycloak 26.2 and earlier:</b> Open <b>Advanced → Advanced settings</b>, set <b>Proof Key for Code Exchange Code Challenge Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
       <p class="wiz-note">Leave <b>Authorization Signed Response Algorithm</b> (and other signing algorithms like <code>RS256</code> / <code>HS256</code>) blank/default — setting <code>HS256</code> on a public client breaks sign-in redirects.</p>
     `)}
