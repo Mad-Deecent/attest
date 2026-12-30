@@ -426,6 +426,62 @@ func TestOryConnectSignInSyncAndRestart(t *testing.T) {
 	}
 }
 
+func TestResolvedProviderRolesClaimEdgeCases(t *testing.T) {
+	fo := newFakeOry(t, "")
+	fo.identities["k-admin"] = map[string]any{
+		"id":              "k-admin",
+		"traits":          map[string]any{"email": "admin@example.com"},
+		"metadata_public": map[string]any{"groups": []string{"attest-admin"}},
+	}
+	l := &live{
+		oidc: &oidcVerifier{
+			cfg: OIDCConfig{
+				Issuer:         fo.pub.URL,
+				RolesClaim:     "groups",
+				KratosAdminURL: fo.kratos.URL,
+			},
+		},
+	}
+	makeTok := func(claims map[string]any) string {
+		s, err := jwt.Signed(fo.signer).Claims(claims).Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	cases := []struct {
+		name     string
+		idClaims map[string]any
+		access   string
+		want     []string
+		lookups  int
+	}{
+		{"null_claim_no_fallback", map[string]any{"groups": nil}, makeTok(map[string]any{}), nil, 0},
+		{"malformed_string_claim_no_fallback", map[string]any{"groups": "attest-admin"}, makeTok(map[string]any{}), nil, 0},
+		{"empty_slice_no_fallback", map[string]any{"groups": []any{}}, makeTok(map[string]any{"groups": []string{"attest-admin"}}), nil, 0},
+		{"id_token_wins_over_access_token", map[string]any{"groups": []any{"resident"}}, makeTok(map[string]any{"groups": []string{"attest-admin"}}), []string{"resident"}, 0},
+		{"absent_in_both_falls_back_to_kratos", map[string]any{}, makeTok(map[string]any{}), []string{"attest-admin"}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fo.mu.Lock()
+			before := fo.kratosLookups
+			fo.mu.Unlock()
+			got := l.resolvedProviderRoles(t.Context(), "k-admin", tc.idClaims, tc.access)
+			fo.mu.Lock()
+			delta := fo.kratosLookups - before
+			fo.mu.Unlock()
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got roles %v, want %v", got, tc.want)
+			}
+			if delta != tc.lookups {
+				t.Fatalf("got %d kratos lookups, want %d", delta, tc.lookups)
+			}
+		})
+	}
+}
+
 func TestOrySyncRequiresKratosAdminURL(t *testing.T) {
 	fo := newFakeOry(t, "")
 	now := time.Now()

@@ -13,9 +13,9 @@ import (
 
 const maxFGARespBytes = 1 << 20 // 1 MiB
 
-// decodeFGADecision reads one complete JSON object containing a boolean
-// "allowed" field within maxFGARespBytes, rejecting truncation, missing
-// fields, or trailing garbage/extra JSON documents.
+// decodeFGADecision reads one complete JSON object containing exactly one
+// boolean "allowed" field (matching case-insensitively to prevent Go's
+// encoding/json duplicate/case-folded key ambiguity) within maxFGARespBytes.
 func decodeFGADecision(r io.Reader) (bool, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, maxFGARespBytes+1))
 	if err != nil {
@@ -24,20 +24,55 @@ func decodeFGADecision(r io.Reader) (bool, error) {
 	if int64(len(raw)) > maxFGARespBytes {
 		return false, fmt.Errorf("fga response exceeded %d bytes", maxFGARespBytes)
 	}
-	var out struct {
-		Allowed *bool `json:"allowed"`
-	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(&out); err != nil {
+	tok, err := dec.Token()
+	if err != nil {
 		return false, err
 	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false, errors.New("fga response must be a JSON object")
+	}
+	var allowed bool
+	seenAllowed := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false, errors.New("fga response object key must be a string")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(key, "allowed") {
+			if seenAllowed {
+				return false, errors.New("fga response contains duplicate allowed key")
+			}
+			var b *bool
+			if err := json.Unmarshal(val, &b); err != nil || b == nil {
+				return false, errors.New("fga response allowed field must be a boolean")
+			}
+			allowed = *b
+			seenAllowed = true
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return false, errors.New("fga response missing closing brace")
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return false, errors.New("fga response contained trailing data")
 	}
-	if out.Allowed == nil {
+	if !seenAllowed {
 		return false, errors.New("fga response missing boolean allowed field")
 	}
-	return *out.Allowed, nil
+	return allowed, nil
 }
 
 func fgaHTTPClient(base *http.Client) *http.Client {
