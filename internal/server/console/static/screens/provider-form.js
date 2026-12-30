@@ -125,8 +125,10 @@ export function form(st, ctx) {
       <div class="wiz-kv"><span>Valid redirect URIs</span>${copyChip(redirectUri)}</div>
       <div class="wiz-kv"><span>Web origins</span>${copyChip(origin)}</div>
     `)}
-    ${wizStep(st, 'kc-oidc-3', 3, 'Require PKCE (S256)', html`
-      <p class="wiz-note">Open <b>Advanced → Proof Key for Code Exchange Code Challenge Method</b>, select <code>S256</code>, and click <b>Save</b>.</p>
+    ${wizStep(st, 'kc-oidc-3', 3, 'Enforce PKCE (S256)', html`
+      <p class="wiz-note"><b>Keycloak 26.3+:</b> Open <b>Settings → Capability config</b>, enable <b>Require PKCE</b> if present, set <b>PKCE Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
+      <p class="wiz-note"><b>Keycloak 26.2 and earlier:</b> Open <b>Advanced → Advanced settings</b>, set <b>Proof Key for Code Exchange Code Challenge Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
+      <p class="wiz-note">Leave <b>Authorization Signed Response Algorithm</b> (and other signing algorithms like <code>RS256</code> / <code>HS256</code>) blank/default — setting <code>HS256</code> on a public client breaks sign-in redirects.</p>
     `)}
     ${wizStep(st, 'kc-oidc-4', 4, 'Create roles and assign yourself admin', html`
       <p class="wiz-note">Under <b>Realm roles → Create role</b>, add these three roles, then assign <code>${st.adminRole}</code> to your own account under <b>Users → Role mapping</b>.</p>

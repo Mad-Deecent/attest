@@ -193,9 +193,9 @@ function view(s) {
     const role = s.form.adminRole;
     return html`<div class="flow"><div class="flow-in">
       <div class="brand"><b>attest</b><span>Set up</span></div><div class="flow-head"></div>
-      <h1 tabindex="-1">attest is set up</h1>
-      <p class="lede">From now on you get here by signing in through your identity provider, with an account that has the role <code>${role}</code>. The setup code no longer works.</p>
-      <div class="flow-foot"><span></span><a class="btn primary" href="/console/login?return=%2Fconsole%2Fpolicy" data-full>Sign in</a></div>
+      <h1 tabindex="-1">Ready for sign-in</h1>
+      <p class="lede">First-run setup is locked and the one-time setup code has been retired. Sign in through your identity provider using an account with the <code>${role}</code> role.</p>
+      <div class="flow-foot"><span></span><a class="btn primary" href="/console/login?return=%2Fconsole%2Fpolicy" data-full>Sign in to console</a></div>
       <p class="after">People enroll at <a class="x" href="${(s.settings?.publicUrl || '') + '/enroll'}" data-full>${host(s.settings?.publicUrl || location.origin)}/enroll</a>.</p>
     </div></div>`;
   }
@@ -234,22 +234,24 @@ function view(s) {
   } else {
     const p = s.settings.provider || {};
     const role = p.roles?.admin || s.form.adminRole;
+    const realm = realmOf(p);
     const known = s.form.changes.length > 0;
     const granted = pf.adminGranted(s.form.changes);
     const who = known && granted
-      ? html`<p class="consequence ok">The account you connected with has <code>${role}</code>. Sign in with it once setup is finished.</p>`
+      ? html`<p class="consequence ok">Your account already has <code>${role}</code> assigned and is ready to sign in.</p>`
       : known
-        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${p.kind === 'keycloak' ? 'Keycloak' : 'your identity provider'}, give your own account the role <code>${role}</code>${realmOf(p) ? html` in the realm <b>${realmOf(p)}</b>` : ''}, then finish and sign in.</p>`
-        : html`<p class="consequence plain">Sign in with an account that has the role <code>${role}</code> once setup is finished.</p>`;
+        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${p.kind === 'keycloak' ? 'Keycloak' : 'your identity provider'}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : ''} before activating SSO.</p>`
+        : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
     body = html`<form data-step="4" novalidate>
-      <h1 tabindex="-1">Finish setup</h1>
-      <p class="lede">After this, the setup code stops working and this console asks you to sign in.</p>
+      <h1 tabindex="-1">Review &amp; activate</h1>
+      <p class="lede">Confirm your settings below. Activating SSO invalidates the one-time setup code printed in your logs and switches this console to sign-in through your identity provider.</p>
       <dl class="kv"><dt>Public address</dt><dd>${s.settings.publicUrl}</dd>
-        <dt>Identity provider</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer || '')}${realmOf(p) ? html`, realm ${realmOf(p)}` : ''}</dd>
-        <dt>Administrators</dt><dd>Accounts with the role <code>${role}</code></dd></dl>
+        <dt>Identity provider</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer || '')}${realm ? html`, realm ${realm}` : ''}</dd>
+        <dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>
+        <dt>Admin role required</dt><dd><code>${role}</code></dd></dl>
       ${who}
-      <p class="note">Locked out later? Restart attest once with <code>-reset-setup</code> and it prints a new setup code.</p>
-      ${err}${foot('Finish setup')}</form>`;
+      <p class="note">Recovery: if you ever lose admin access or need to reconfigure your provider, start attest once with <code>-reset-setup</code> to reopen this wizard with a fresh one-time code.</p>
+      ${err}${foot('Activate SSO & finish')}</form>`;
   }
   return html`<div class="flow"><div class="flow-in">${head}${body}</div></div>`;
 }
