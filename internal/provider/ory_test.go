@@ -228,6 +228,44 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 	}
 }
 
+func TestOryAdminWrite404IsNotSuccess(t *testing.T) {
+	var pub *httptest.Server
+	pub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": pub.URL})
+	}))
+	defer pub.Close()
+
+	// Case A: GET 404 -> POST 404 must fail (must not report "created").
+	post404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer post404.Close()
+	if res, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		URL: pub.URL, AdminURL: post404.URL, PublicURL: "https://attest.example.com",
+	}); err == nil || len(res.Changes) != 0 {
+		t.Fatalf("expected POST 404 to fail with no created change, got res=%+v err=%v", res, err)
+	}
+
+	// Case B: GET 200 (needs update) -> PUT 404 must fail (must not report "updated").
+	put404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"client_id":                  "attest-enroll",
+				"token_endpoint_auth_method": "none",
+				"redirect_uris":              []string{},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer put404.Close()
+	if res, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		URL: pub.URL, AdminURL: put404.URL, PublicURL: "https://attest.example.com",
+	}); err == nil || len(res.Changes) != 0 {
+		t.Fatalf("expected PUT 404 to fail with no updated change, got res=%+v err=%v", res, err)
+	}
+}
+
 func TestOryRejectsUnsupportedCredentialsAndRedirects(t *testing.T) {
 	cases := []struct {
 		name string
@@ -342,5 +380,26 @@ func TestKratosAdminGroupsAndPagination(t *testing.T) {
 	}
 	if len(all) != 2 || all[0].ID != "id-1" || all[1].ID != "id-2" || !slices.Equal(all[1].Groups, []string{"attest-admin"}) {
 		t.Fatalf("unexpected paginated list: %+v", all)
+	}
+	// Exhausting maxPages with a rel="next" link remaining must return an error.
+	if _, err := ka.ListIdentities(t.Context(), 1); err == nil || !strings.Contains(err.Error(), "exceeded 1 pages") {
+		t.Fatalf("expected truncation error when maxPages=1 on 2-page directory, got %v", err)
+	}
+}
+
+func TestKratosGetIdentityRejectsIDMismatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":              "other-admin-id",
+			"traits":          map[string]any{"email": "admin@example.com"},
+			"metadata_public": map[string]any{"groups": []string{"attest-admin"}},
+		})
+	}))
+	defer srv.Close()
+
+	ka := KratosAdmin{BaseURL: srv.URL, Client: Client}
+	got, err := ka.GetIdentity(t.Context(), "requested-user-id")
+	if err == nil || !strings.Contains(err.Error(), "mismatch") || len(got.Groups) != 0 {
+		t.Fatalf("expected mismatch error with no groups leaked, got ident=%+v err=%v", got, err)
 	}
 }

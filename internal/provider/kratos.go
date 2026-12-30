@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,29 @@ import (
 	"slices"
 	"strings"
 )
+
+const (
+	maxKratosSmallBody = 1 << 20 // 1 MiB
+	maxKratosPageBody  = 4 << 20 // 4 MiB
+)
+
+func decodeStrictJSON(r io.Reader, limit int64, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response exceeded %d bytes", limit)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON document")
+	}
+	return nil
+}
 
 // ErrNotFound is returned by KratosAdmin.GetIdentity when the identity does not exist.
 var ErrNotFound = errors.New("not found")
@@ -66,7 +90,7 @@ func (k KratosAdmin) Verify(ctx context.Context) error {
 		return fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, resp.StatusCode)
 	}
 	var list []json.RawMessage
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &list); err != nil {
 		return fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
 	}
 	return nil
@@ -100,11 +124,14 @@ func (k KratosAdmin) GetIdentity(ctx context.Context, id string) (KratosIdentity
 		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: status %d", baseURL.Host, resp.StatusCode)
 	}
 	var raw rawKratosIdentity
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &raw); err != nil {
 		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
 	}
 	if raw.ID == "" {
 		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity missing id", baseURL.Host)
+	}
+	if raw.ID != id {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity id mismatch", baseURL.Host)
 	}
 	return parseKratosIdentity(raw), nil
 }
@@ -121,9 +148,14 @@ func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]Kratos
 	}
 	nextURL := base + "/admin/identities?page_size=100"
 	seen := map[string]bool{}
+	visitedPages := map[string]bool{}
 	var out []KratosIdentity
 
 	for page := 0; page < maxPages && nextURL != ""; page++ {
+		if visitedPages[nextURL] {
+			return nil, fmt.Errorf("ory kratos admin at %s: pagination cycle detected", baseURL.Host)
+		}
+		visitedPages[nextURL] = true
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
 		if err != nil {
 			return nil, err
@@ -132,7 +164,7 @@ func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]Kratos
 		if err != nil {
 			return nil, fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxKratosPageBody+1))
 		linkHeader := resp.Header.Get("Link")
 		status := resp.StatusCode
 		resp.Body.Close()
@@ -146,9 +178,16 @@ func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]Kratos
 		if readErr != nil {
 			return nil, fmt.Errorf("ory kratos admin at %s: read reply: %w", baseURL.Host, readErr)
 		}
+		if int64(len(body)) > maxKratosPageBody {
+			return nil, fmt.Errorf("ory kratos admin at %s: page response exceeded limit", baseURL.Host)
+		}
 		var raws []rawKratosIdentity
-		if err := json.Unmarshal(body, &raws); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		if err := dec.Decode(&raws); err != nil {
 			return nil, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("ory kratos admin at %s: unexpected trailing data", baseURL.Host)
 		}
 		for _, raw := range raws {
 			if raw.ID == "" || seen[raw.ID] {
@@ -158,6 +197,9 @@ func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]Kratos
 			out = append(out, parseKratosIdentity(raw))
 		}
 		nextURL = nextKratosLink(baseURL, req.URL, linkHeader)
+	}
+	if nextURL != "" {
+		return nil, fmt.Errorf("ory kratos admin at %s: directory exceeded %d pages; refusing partial sync", baseURL.Host, maxPages)
 	}
 	return out, nil
 }

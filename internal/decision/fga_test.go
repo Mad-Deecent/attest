@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -191,5 +192,36 @@ func TestOryKetoClientAllowDenyAndFailClosed(t *testing.T) {
 	}
 	if err := polBadEngine.Validate(); err == nil {
 		t.Fatal("expected unsupported engine to fail validation")
+	}
+
+	// Trailing garbage, conflicting decisions, missing allowed field, and oversized bodies fail closed on both engines.
+	openfgaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer openfgaSrv.Close()
+	ofga := &CompositeAuthorizer{
+		Base: base,
+		Rules: map[string]PermissionRule{
+			"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "openfga", Store: "s1", Endpoint: openfgaSrv.URL, Relation: "operator"}},
+		},
+	}
+	status = http.StatusOK
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"trailing_garbage", `{"allowed":true} garbage`},
+		{"conflicting_second_decision", `{"allowed":true}{"allowed":false}`},
+		{"missing_allowed", `{}`},
+		{"oversized_body", `{"allowed":true,"pad":"` + strings.Repeat("x", maxFGARespBytes+16) + `"}`},
+	} {
+		body = tc.body
+		if ok, err := authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"}); err == nil || ok {
+			t.Fatalf("keto %s: expected fail-closed error, got ok=%v err=%v", tc.name, ok, err)
+		}
+		if ok, err := ofga.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"}); err == nil || ok {
+			t.Fatalf("openfga %s: expected fail-closed error, got ok=%v err=%v", tc.name, ok, err)
+		}
 	}
 }

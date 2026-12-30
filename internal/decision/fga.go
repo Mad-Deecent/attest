@@ -11,6 +11,35 @@ import (
 	"time"
 )
 
+const maxFGARespBytes = 1 << 20 // 1 MiB
+
+// decodeFGADecision reads one complete JSON object containing a boolean
+// "allowed" field within maxFGARespBytes, rejecting truncation, missing
+// fields, or trailing garbage/extra JSON documents.
+func decodeFGADecision(r io.Reader) (bool, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxFGARespBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if int64(len(raw)) > maxFGARespBytes {
+		return false, fmt.Errorf("fga response exceeded %d bytes", maxFGARespBytes)
+	}
+	var out struct {
+		Allowed *bool `json:"allowed"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&out); err != nil {
+		return false, err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return false, errors.New("fga response contained trailing data")
+	}
+	if out.Allowed == nil {
+		return false, errors.New("fga response missing boolean allowed field")
+	}
+	return *out.Allowed, nil
+}
+
 func fgaHTTPClient(base *http.Client) *http.Client {
 	var cp http.Client
 	if base != nil {
@@ -85,13 +114,7 @@ func (c *OpenFGAClient) Check(identityID, permission, resource string, rule FGAR
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("fga check returned status %d", resp.StatusCode)
 	}
-	var out struct {
-		Allowed bool `json:"allowed"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return false, err
-	}
-	return out.Allowed, nil
+	return decodeFGADecision(resp.Body)
 }
 
 // OryKetoClient calls an Ory Keto HTTP POST /relation-tuples/check endpoint
@@ -158,19 +181,17 @@ func (c *OryKetoClient) Check(identityID, permission, resource string, rule FGAR
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusForbidden {
-		var out struct {
-			Allowed bool `json:"allowed"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		allowed, err := decodeFGADecision(resp.Body)
+		if err != nil {
 			return false, err
 		}
 		if resp.StatusCode == http.StatusForbidden {
-			if out.Allowed {
+			if allowed {
 				return false, errors.New("ory-keto returned contradictory 403 with allowed=true")
 			}
 			return false, nil
 		}
-		return out.Allowed, nil
+		return allowed, nil
 	}
 	return false, fmt.Errorf("ory-keto check returned status %d", resp.StatusCode)
 }

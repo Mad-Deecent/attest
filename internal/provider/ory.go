@@ -165,9 +165,10 @@ func (a *oryAdmin) send(ctx context.Context, method, path string, in, out any) (
 	if err != nil {
 		return 0, fmt.Errorf("ory hydra admin at %s: read reply: %w", u.Host, err)
 	}
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
+	if resp.StatusCode == http.StatusNotFound && method == http.MethodGet {
 		return resp.StatusCode, nil
+	}
+	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return resp.StatusCode, fmt.Errorf("ory hydra admin refused the request (%d%s)", resp.StatusCode, oryReason(raw))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
@@ -227,6 +228,9 @@ func (a *oryAdmin) ensureClient(ctx context.Context, clientID string, public *ur
 		}
 		change.Action = "created"
 		return change, nil
+	}
+	if existing == nil {
+		return change, fmt.Errorf("ory hydra admin: GET %s: empty client reply", clientPath)
 	}
 
 	authMethod, _ := existing["token_endpoint_auth_method"].(string)
