@@ -12,8 +12,12 @@ const KEY_CHANGES = 'attest.setup.changes';
 
 /**
  * @typedef {{ step: number, code: string, address: string, busy: boolean, error: string, settings: any,
- *   form: pf.FormState, reconnect: boolean, finished: boolean }} SetupState
+ *   form: pf.FormState, reconnect: boolean, finished: boolean,
+ *   adminStatus: any, adminLoading: boolean, adminCheckedFor: string,
+ *   adminForm: { email: string, firstName: string, lastName: string, password: string, confirm: string, busy: boolean, error: string, createdEmail: string } }} SetupState
  */
+
+const blankAdminForm = () => ({ email: '', firstName: '', lastName: '', password: '', confirm: '', busy: false, error: '', createdEmail: '' });
 
 const store = {
   get: (/** @type {string} */ k) => { try { return sessionStorage.getItem(k) || ''; } catch { return ''; } },
@@ -24,7 +28,12 @@ const store = {
 /** @param {HTMLElement} app */
 export async function setupFlow(app) {
   /** @type {SetupState} */
-  const s = { step: 1, code: '', address: '', busy: false, error: '', settings: null, form: pf.blank(null), reconnect: false, finished: false };
+  const s = {
+    step: 1, code: '', address: '', busy: false, error: '', settings: null,
+    form: pf.blank(null), reconnect: false, finished: false,
+    adminStatus: null, adminLoading: false, adminCheckedFor: '',
+    adminForm: blankAdminForm(),
+  };
   document.title = 'Set up · attest';
 
   // A reload keeps the session: the cookie survives and the token is kept
@@ -34,6 +43,7 @@ export async function setupFlow(app) {
     setCSRF(csrf);
     try {
       await load(s);
+      s.form = pf.blank(null, s.settings?.bundledOry || null);
       s.step = !s.settings.publicUrl ? 2 : !s.settings.provider ? 3 : 4;
       try { s.form.changes = JSON.parse(store.get(KEY_CHANGES) || '[]'); } catch { s.form.changes = []; }
     } catch {
@@ -44,6 +54,7 @@ export async function setupFlow(app) {
 
   const draw = (focus = true) => {
     put(app, view(s));
+    if (s.step === 4) maybeLoadAdminStatus(s, () => draw(false));
     if (focus) /** @type {HTMLElement|null} */ (app.querySelector('h1'))?.focus({ preventScroll: true });
     if (focus && s.step === 1) /** @type {HTMLElement|null} */ (app.querySelector('[data-f="code"]'))?.focus();
   };
@@ -57,7 +68,18 @@ export async function setupFlow(app) {
       if (out) put(out, addressEffects(s.address));
       return;
     }
-    if (pf.input(s.form, e)) { draw(false); /** @type {HTMLElement|null} */ (app.querySelector(`[data-${t.dataset.kind ? 'kind' : 'auth'}="${t.dataset.kind || t.dataset.auth}"]`))?.focus(); }
+    if (t.dataset.af && t.dataset.af in s.adminForm) {
+      /** @type {any} */ (s.adminForm)[t.dataset.af] = t.value;
+      return;
+    }
+    if (pf.input(s.form, e, s.settings?.bundledOry || null)) {
+      draw(false);
+      const sel = t.dataset.kind ? `[data-kind="${t.dataset.kind}"]`
+        : t.dataset.oryMode ? `[data-ory-mode="${t.dataset.oryMode}"]`
+          : 'oryManual' in t.dataset ? '[data-ory-manual]'
+            : `[data-auth="${t.dataset.auth}"]`;
+      /** @type {HTMLElement|null} */ (app.querySelector(sel))?.focus();
+    }
   };
   app.onchange = app.oninput;
 
@@ -65,8 +87,9 @@ export async function setupFlow(app) {
     const t = /** @type {Element} */ (e.target);
     if (pf.click(s.form, e)) { draw(false); return; }
     if (t.closest('[data-back]')) { s.error = ''; s.step = Math.max(2, s.step - 1); draw(); return; }
-    if (t.closest('[data-reconnect]')) { s.reconnect = true; s.form = pf.blank(s.settings.provider); draw(false); app.querySelector('input')?.focus(); return; }
-    if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; draw(); }
+    if (t.closest('[data-reconnect]')) { s.reconnect = true; s.form = pf.blank(s.settings.provider, s.settings?.bundledOry || null); draw(false); app.querySelector('input')?.focus(); return; }
+    if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; s.adminCheckedFor = ''; draw(); return; }
+    if (t.closest('[data-create-admin]')) { await createFirstAdmin(s, draw); return; }
   };
 
   app.onsubmit = async (e) => {
@@ -117,6 +140,7 @@ async function openSession(s) {
   setCSRF(res.csrf);
   store.set(KEY_CSRF, res.csrf);
   await load(s);
+  s.form = pf.blank(null, s.settings?.bundledOry || null);
   s.step = 2;
 }
 
@@ -136,15 +160,69 @@ async function saveAddress(s) {
   }
 }
 
+/** @param {SetupState} s @param {() => void} redraw */
+async function maybeLoadAdminStatus(s, redraw) {
+  const p = s.settings?.provider;
+  if (!p || p.kind !== 'ory' || !p.kratosAdminUrl) return;
+  const key = `${p.issuer}|${p.kratosAdminUrl}`;
+  if (s.adminLoading || s.adminCheckedFor === key) return;
+  s.adminCheckedFor = key;
+  s.adminLoading = true;
+  try {
+    s.adminStatus = await get('/v1/settings/ory/admin-status');
+  } catch (e) {
+    s.adminStatus = { supported: false, error: plain(e) };
+  }
+  s.adminLoading = false;
+  redraw();
+}
+
+/** @param {SetupState} s @param {(focus?: boolean) => void} draw */
+async function createFirstAdmin(s, draw) {
+  const af = s.adminForm;
+  if (af.busy) return;
+  af.error = '';
+  const email = af.email.trim();
+  if (!email || !email.includes('@')) { af.error = 'Enter a valid email address.'; draw(false); return; }
+  if (af.password.length < 12 || af.password.length > 128) { af.error = 'Password must be between 12 and 128 characters.'; draw(false); return; }
+  if (af.password !== af.confirm) { af.error = 'Passwords do not match.'; draw(false); return; }
+  af.busy = true;
+  draw(false);
+  try {
+    const res = await post('/v1/settings/ory/bootstrap-admin', {
+      email,
+      password: af.password,
+      firstName: af.firstName.trim() || undefined,
+      lastName: af.lastName.trim() || undefined,
+    });
+    af.createdEmail = res.email || email;
+    af.email = '';
+    af.firstName = '';
+    af.lastName = '';
+    s.adminCheckedFor = '';
+    s.adminStatus = await get('/v1/settings/ory/admin-status');
+    announce('Administrator account created.');
+  } catch (e) {
+    af.error = plain(e);
+  } finally {
+    af.password = '';
+    af.confirm = '';
+    af.busy = false;
+  }
+  draw(false);
+}
+
 /** @param {SetupState} s @param {(focus?: boolean) => void} draw */
 async function connect(s, draw) {
-  const missing = pf.missing(s.form);
+  const missing = pf.missing(s.form, s.settings?.bundledOry || null);
   if (missing) { s.form.error = missing; return; }
   s.form.busy = true;
   draw(false);
   try {
     s.settings.provider = await pf.connect(s.form);
     s.reconnect = false;
+    s.adminCheckedFor = '';
+    s.adminStatus = null;
     store.set(KEY_CHANGES, JSON.stringify(s.form.changes));
   } catch (e) {
     if (e instanceof ApiError && (e.status === 401 || e.status === 410)) throw e;
@@ -228,8 +306,8 @@ function view(s) {
         ? html`<dl class="kv"><dt>Connected to</dt><dd>${providerLabel(p)} at ${host(p.issuer)}</dd><dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>${p.kratosAdminUrl ? html`<dt>Directory</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}</dl>
           ${s.form.changes.length ? pf.changesView(s.form.changes, s.form.adminRole, 'What attest did') : ''}
           <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><span class="btns"><button class="btn quiet" type="button" data-reconnect>Connect again</button><button class="btn primary" type="button" data-next>Continue</button></span></div>`
-        : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl })}
-          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${s.form.busy ? raw('aria-busy="true"') : ''}>${pf.submitLabel(s.form)}</button></div>`}
+        : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl, bundledOry: s.settings.bundledOry || null })}
+          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${s.form.busy ? raw('aria-busy="true"') : ''} ${(s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry) ? raw('disabled') : ''}>${pf.submitLabel(s.form, s.settings.bundledOry || null)}</button></div>`}
       </form>`;
   } else {
     const p = s.settings.provider || {};
@@ -237,12 +315,42 @@ function view(s) {
     const realm = realmOf(p);
     const known = s.form.changes.length > 0;
     const granted = pf.adminGranted(s.form.changes);
-    const who = known && granted
-      ? html`<p class="consequence ok">Your account already has <code>${role}</code> assigned and is ready to sign in.</p>`
-      : known
-        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${providerLabel(p)}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` via <code>metadata_public.groups</code>` : ''} before activating SSO.</p>`
-        : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` in Ory Kratos <code>metadata_public.groups</code>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
-    body = html`<form data-step="4" novalidate>
+    const oryAdmin = p.kind === 'ory' && p.kratosAdminUrl ? s.adminStatus : null;
+    let who;
+    let bootstrapPanel = html``;
+    if (oryAdmin?.supported) {
+      if (oryAdmin.adminCount >= 1) {
+        who = html`<p class="consequence ok">Found ${oryAdmin.adminCount} administrator ${oryAdmin.adminCount === 1 ? 'account' : 'accounts'} with <code>${role}</code> in Ory Kratos${s.adminForm.createdEmail ? html` (including <b>${s.adminForm.createdEmail}</b>)` : ''} — ready to sign in.</p>`;
+      } else {
+        const af = s.adminForm;
+        who = html`<p class="consequence"><b>No administrator exists in Ory Kratos yet.</b> Create your first <code>${role}</code> account below before activating SSO.</p>`;
+        bootstrapPanel = html`<div class="wiz mt-12">
+          <div class="wiz-head"><h3>Create your first administrator</h3><span class="pill ok">Ory Kratos</span></div>
+          <p class="wiz-note mt-8">Created directly in Kratos with <code>${role}</code> in admin-managed <code>metadata_public.groups</code>. Passwords go straight to Kratos and are never stored by attest.</p>
+          <div class="fields-2 mt-8">
+            <label class="field">Email<input data-af="email" type="email" value="${af.email}" placeholder="you@example.com" autocomplete="username" spellcheck="false"></label>
+            <label class="field">First name (optional)<input data-af="firstName" value="${af.firstName}" autocomplete="given-name"></label>
+          </div>
+          <div class="fields-2">
+            <label class="field">Last name (optional)<input data-af="lastName" value="${af.lastName}" autocomplete="family-name"></label>
+            <span></span>
+          </div>
+          <div class="fields-2">
+            <label class="field">Password<input data-af="password" type="password" value="${af.password}" minlength="12" autocomplete="new-password" placeholder="At least 12 characters"></label>
+            <label class="field">Confirm password<input data-af="confirm" type="password" value="${af.confirm}" minlength="12" autocomplete="new-password"></label>
+          </div>
+          ${af.error ? problem(af.error) : ''}
+          <div class="acts"><button class="btn primary" type="button" data-create-admin ${af.busy ? raw('aria-busy="true" disabled') : ''}>${af.busy ? 'Creating…' : 'Create admin account'}</button></div>
+        </div>`;
+      }
+    } else if (known && granted) {
+      who = html`<p class="consequence ok">Your account already has <code>${role}</code> assigned and is ready to sign in.</p>`;
+    } else if (known) {
+      who = html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${providerLabel(p)}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` via <code>metadata_public.groups</code>` : ''} before activating SSO.</p>`;
+    } else {
+      who = html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : p.kind === 'ory' ? html` in Ory Kratos <code>metadata_public.groups</code>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
+    }
+    body = html`${bootstrapPanel}<form data-step="4" novalidate>
       <h1 tabindex="-1">Review &amp; activate</h1>
       <p class="lede">Confirm your settings below. Activating SSO invalidates the one-time setup code printed in your logs and switches this console to sign-in through your identity provider.</p>
       <dl class="kv"><dt>Public address</dt><dd>${s.settings.publicUrl}</dd>

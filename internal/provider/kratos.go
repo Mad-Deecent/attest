@@ -39,6 +39,20 @@ func decodeStrictJSON(r io.Reader, limit int64, dst any) error {
 // ErrNotFound is returned by KratosAdmin.GetIdentity when the identity does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrConflict is returned by KratosAdmin.CreateIdentity when an identity with
+// the same identifier already exists.
+var ErrConflict = errors.New("conflict")
+
+// KratosCreateIdentity describes a new password-backed identity to create via
+// the Kratos Admin API. Groups are written strictly to metadata_public.groups.
+type KratosCreateIdentity struct {
+	Email     string
+	Password  string
+	FirstName string
+	LastName  string
+	Groups    []string
+}
+
 // KratosIdentity is the slice of an Ory Kratos identity attest consumes.
 // Groups are read strictly from admin-managed metadata_public.groups, never
 // from self-editable traits.
@@ -134,6 +148,112 @@ func (k KratosAdmin) GetIdentity(ctx context.Context, id string) (KratosIdentity
 		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity id mismatch", baseURL.Host)
 	}
 	return parseKratosIdentity(raw), nil
+}
+
+// CreateIdentity creates a new identity via POST /admin/identities with
+// password credentials and admin-managed metadata_public.groups.
+// Passwords are never logged or echoed in errors.
+func (k KratosAdmin) CreateIdentity(ctx context.Context, in KratosCreateIdentity) (KratosIdentity, error) {
+	email := strings.TrimSpace(in.Email)
+	if !validEmail(email) {
+		return KratosIdentity{}, inputf("a valid email address is required")
+	}
+	if len(in.Password) < 12 || len(in.Password) > 128 {
+		return KratosIdentity{}, inputf("password must be between 12 and 128 characters")
+	}
+	first := strings.TrimSpace(in.FirstName)
+	last := strings.TrimSpace(in.LastName)
+	if len(first) > 100 || len(last) > 100 {
+		return KratosIdentity{}, inputf("first and last name must be 100 characters or fewer")
+	}
+	traits := map[string]any{"email": email}
+	if first != "" || last != "" {
+		nameObj := map[string]string{}
+		if first != "" {
+			nameObj["first"] = first
+		}
+		if last != "" {
+			nameObj["last"] = last
+		}
+		traits["name"] = nameObj
+	}
+	var groups []string
+	for _, g := range in.Groups {
+		g = strings.TrimSpace(g)
+		if g != "" && !slices.Contains(groups, g) {
+			groups = append(groups, g)
+		}
+	}
+	slices.Sort(groups)
+	payload := map[string]any{
+		"schema_id": "default",
+		"traits":    traits,
+		"credentials": map[string]any{
+			"password": map[string]any{
+				"config": map[string]any{
+					"password": in.Password,
+				},
+			},
+		},
+	}
+	if len(groups) > 0 {
+		payload["metadata_public"] = map[string]any{"groups": groups}
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return KratosIdentity{}, err
+	}
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return KratosIdentity{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/admin/identities", bytes.NewReader(rawBody))
+	if err != nil {
+		return KratosIdentity{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+	}
+	defer resp.Body.Close()
+	if redirected(resp.StatusCode) {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusConflict {
+		return KratosIdentity{}, ErrConflict
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return KratosIdentity{}, inputf("ory kratos rejected identity%s", oryReason(errBody))
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: create identity status %d", baseURL.Host, resp.StatusCode)
+	}
+	var raw rawKratosIdentity
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &raw); err != nil {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: unexpected reply", baseURL.Host)
+	}
+	if raw.ID == "" {
+		return KratosIdentity{}, fmt.Errorf("ory kratos admin at %s: identity missing id", baseURL.Host)
+	}
+	return parseKratosIdentity(raw), nil
+}
+
+func validEmail(s string) bool {
+	if s == "" || len(s) > 254 {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+	}
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	return true
 }
 
 // DeleteSessions revokes all active Kratos sessions for an identity via
