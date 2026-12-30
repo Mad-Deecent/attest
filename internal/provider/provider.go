@@ -47,6 +47,9 @@ type Request struct {
 	// KratosAdminURL is the optional Ory Kratos Admin API base URL for
 	// directory verification and metadata_public.groups RBAC sync.
 	KratosAdminURL string `json:"kratosAdminUrl,omitempty"`
+	// KratosPublicURL is the optional Ory Kratos Public API base URL enabling
+	// attest's native /auth/login and /auth/consent browser UI.
+	KratosPublicURL string `json:"kratosPublicUrl,omitempty"`
 	// Realm is the Keycloak realm people and agents live in.
 	Realm string `json:"realm,omitempty"`
 	// AdminRealm is where the admin credential lives, when not Realm (often
@@ -70,16 +73,18 @@ type Request struct {
 
 // Result is how to reach the provider, and what connecting changed there.
 type Result struct {
-	Issuer         string   `json:"issuer"`
-	ClientID       string   `json:"clientId,omitempty"`
-	RolesClaim     string   `json:"rolesClaim,omitempty"`
-	KratosAdminURL string   `json:"kratosAdminUrl,omitempty"`
-	Changes        []Change `json:"changes"`
+	Issuer          string   `json:"issuer"`
+	ClientID        string   `json:"clientId,omitempty"`
+	RolesClaim      string   `json:"rolesClaim,omitempty"`
+	HydraAdminURL   string   `json:"hydraAdminUrl,omitempty"`
+	KratosAdminURL  string   `json:"kratosAdminUrl,omitempty"`
+	KratosPublicURL string   `json:"kratosPublicUrl,omitempty"`
+	Changes         []Change `json:"changes"`
 }
 
 // Change is one thing an adapter made sure of.
 type Change struct {
-	// Object is "role", "client", "directory", or "role grant".
+	// Object is "role", "client", "directory", "auth-ui", or "role grant".
 	Object string `json:"object"`
 	Name   string `json:"name"`
 	// Action is created, found, updated, or skipped.

@@ -182,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	s.setupRoutes(mux)
 	s.settingsRoutes(mux)
 	s.consoleRoutes(mux)
+	s.authRoutes(mux)
 	s.integrationRoutes(mux)
 
 	// Admin endpoints take a bearer token or a console session, never the

@@ -15,9 +15,14 @@ spec:
       {{- include "attest.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.podAnnotations .Values.ory.bundled.enabled }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.ory.bundled.enabled }}
+        checksum/ory-config: {{ include (print $.Template.BasePath "/ory-configmap.yaml") . | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "attest.labels" . | nindent 8 }}
@@ -33,6 +38,76 @@ spec:
       automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.ory.bundled.enabled }}
+      {{- $secretName := required "ory.bundled.existingSecret is required when ory.bundled.enabled=true" .Values.ory.bundled.existingSecret }}
+      {{- $hydraImg := printf "%s:%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+      {{- if hasPrefix "sha256:" .Values.ory.bundled.hydra.image.tag }}
+      {{- $hydraImg = printf "%s@%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+      {{- end }}
+      {{- $kratosImg := printf "%s:%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+      {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
+      {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+      {{- end }}
+      {{- $hydraSQLite := printf "sqlite://%s/ory-hydra.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+      {{- $kratosSQLite := printf "sqlite://%s/ory-kratos.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+      initContainers:
+        - name: ory-hydra-migrate
+          image: {{ $hydraImg | quote }}
+          imagePullPolicy: {{ .Values.ory.bundled.hydra.image.pullPolicy }}
+          args:
+            - migrate
+            - sql
+            - -e
+            - --yes
+          env:
+            - name: DSN
+              {{- if eq .Values.ory.bundled.storage.mode "postgres" }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: hydraDsn
+              {{- else }}
+              value: {{ $hydraSQLite | quote }}
+              {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.ory.bundled.hydra.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: ory-config
+              mountPath: /etc/ory
+              readOnly: true
+        - name: ory-kratos-migrate
+          image: {{ $kratosImg | quote }}
+          imagePullPolicy: {{ .Values.ory.bundled.kratos.image.pullPolicy }}
+          args:
+            - migrate
+            - sql
+            - -e
+            - --yes
+          env:
+            - name: DSN
+              {{- if eq .Values.ory.bundled.storage.mode "postgres" }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: kratosDsn
+              {{- else }}
+              value: {{ $kratosSQLite | quote }}
+              {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.ory.bundled.kratos.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: ory-config
+              mountPath: /etc/ory
+              readOnly: true
+      {{- end }}
       containers:
         - name: attest
           image: {{ include "attest.image" . | quote }}
@@ -84,6 +159,132 @@ spec:
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- if .Values.ory.bundled.enabled }}
+        {{- $secretName := .Values.ory.bundled.existingSecret }}
+        {{- $hydraImg := printf "%s:%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+        {{- if hasPrefix "sha256:" .Values.ory.bundled.hydra.image.tag }}
+        {{- $hydraImg = printf "%s@%s" .Values.ory.bundled.hydra.image.repository .Values.ory.bundled.hydra.image.tag }}
+        {{- end }}
+        {{- $kratosImg := printf "%s:%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+        {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
+        {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
+        {{- end }}
+        {{- $hydraSQLite := printf "sqlite://%s/ory-hydra.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+        {{- $kratosSQLite := printf "sqlite://%s/ory-kratos.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+        - name: ory-hydra
+          image: {{ $hydraImg | quote }}
+          imagePullPolicy: {{ .Values.ory.bundled.hydra.image.pullPolicy }}
+          args:
+            - serve
+            - all
+            - --config
+            - /etc/ory/hydra.yaml
+          env:
+            - name: DSN
+              {{- if eq .Values.ory.bundled.storage.mode "postgres" }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: hydraDsn
+              {{- else }}
+              value: {{ $hydraSQLite | quote }}
+              {{- end }}
+            - name: SECRETS_SYSTEM
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: hydraSecretsSystem
+            - name: SECRETS_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: hydraSecretsCookie
+          ports:
+            - name: hydra-public
+              containerPort: {{ .Values.ory.bundled.hydra.publicPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: hydra-public
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/alive
+              port: hydra-public
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.ory.bundled.hydra.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: ory-config
+              mountPath: /etc/ory
+              readOnly: true
+        - name: ory-kratos
+          image: {{ $kratosImg | quote }}
+          imagePullPolicy: {{ .Values.ory.bundled.kratos.image.pullPolicy }}
+          args:
+            - serve
+            - --config
+            - /etc/ory/kratos.yaml
+            - --watch-courier=false
+          env:
+            - name: DSN
+              {{- if eq .Values.ory.bundled.storage.mode "postgres" }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: kratosDsn
+              {{- else }}
+              value: {{ $kratosSQLite | quote }}
+              {{- end }}
+            - name: SECRETS_DEFAULT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: kratosSecretsDefault
+            - name: SECRETS_CIPHER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: kratosSecretsCipher
+            - name: SECRETS_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: kratosSecretsCookie
+          ports:
+            - name: kratos-public
+              containerPort: {{ .Values.ory.bundled.kratos.publicPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: kratos-public
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/alive
+              port: kratos-public
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.ory.bundled.kratos.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: ory-config
+              mountPath: /etc/ory
+              readOnly: true
+        {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -92,6 +293,11 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if .Values.ory.bundled.enabled }}
+        - name: ory-config
+          configMap:
+            name: {{ include "attest.fullname" . }}-ory-config
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

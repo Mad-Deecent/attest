@@ -410,6 +410,7 @@ func TestConsoleIsServedWithStrictHeaders(t *testing.T) {
 	}
 	_ = fs.WalkDir(consoleFiles, "console", func(path string, d fs.DirEntry, err error) error { return walk(consoleFiles, path, d, err) })
 	_ = fs.WalkDir(enrollFiles, "enroll", func(path string, d fs.DirEntry, err error) error { return walk(enrollFiles, path, d, err) })
+	_ = fs.WalkDir(authFiles, "auth", func(path string, d fs.DirEntry, err error) error { return walk(authFiles, path, d, err) })
 }
 
 func TestConsoleLivesOnThePublicHost(t *testing.T) {

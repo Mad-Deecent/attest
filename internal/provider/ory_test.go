@@ -433,3 +433,94 @@ func TestKratosRejectsNullArrays(t *testing.T) {
 		t.Fatalf("expected second-page null to error with no partial results, got %+v err=%v", got, err)
 	}
 }
+
+func TestOryConnectKratosPublicURLAndAuthClients(t *testing.T) {
+	var pub *httptest.Server
+	pub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": pub.URL})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer pub.Close()
+
+	var kpSrv *httptest.Server
+	actionHost := ""
+	kpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health/ready":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/sessions/whoami":
+			if r.Header.Get("Cookie") == "ory_kratos_session=valid" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true,
+					"identity": map[string]any{
+						"id":              "k-1",
+						"traits":          map[string]any{"email": "a@example.com"},
+						"metadata_public": map[string]any{"groups": []string{"resident"}},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/self-service/login/flows":
+			target := kpSrv.URL + "/self-service/login?flow=f1"
+			if actionHost != "" {
+				target = actionHost + "/self-service/login?flow=f1"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "f1",
+				"ui": map[string]any{
+					"action": target,
+					"method": "POST",
+					"nodes":  []map[string]any{{"type": "input", "attributes": map[string]any{"name": "csrf_token", "type": "hidden", "value": "c1"}}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer kpSrv.Close()
+
+	res, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		Kind:            "ory",
+		URL:             pub.URL,
+		KratosPublicURL: kpSrv.URL,
+		PublicURL:       "https://attest.example.com",
+	})
+	if err != nil {
+		t.Fatalf("connect with kratosPublicUrl failed: %v", err)
+	}
+	if res.KratosPublicURL != kpSrv.URL || len(res.Changes) != 1 || res.Changes[0].Object != "auth-ui" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	kp := KratosPublicClient{BaseURL: kpSrv.URL, Client: Client}
+	sess, active, err := kp.WhoAmI(t.Context(), "ory_kratos_session=valid")
+	if err != nil || !active || sess.Identity.ID != "k-1" || !slices.Equal(sess.Identity.Groups, []string{"resident"}) {
+		t.Fatalf("unexpected whoami: sess=%+v active=%v err=%v", sess, active, err)
+	}
+	if _, active, err := kp.WhoAmI(t.Context(), ""); err != nil || active {
+		t.Fatalf("expected 401 -> active=false, err=nil; got active=%v err=%v", active, err)
+	}
+	flow, err := kp.GetLoginFlow(t.Context(), "f1", "")
+	if err != nil || flow.Method != http.MethodPost || len(flow.Nodes) != 1 {
+		t.Fatalf("unexpected login flow: %+v err=%v", flow, err)
+	}
+	actionHost = "https://evil.example.com"
+	if _, err := kp.GetLoginFlow(t.Context(), "f1", ""); err == nil || !strings.Contains(err.Error(), "origin mismatch") {
+		t.Fatalf("expected foreign ui.action origin rejected, got %v", err)
+	}
+
+	// HydraFlowClient rejects invalid redirect_to URLs.
+	badRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"redirect_to": "javascript:alert(1)"})
+	}))
+	defer badRedir.Close()
+	hf := HydraFlowClient{BaseURL: badRedir.URL, Client: Client}
+	if _, err := hf.AcceptLoginRequest(t.Context(), "c1", "u1", false, 0); err == nil {
+		t.Fatal("expected invalid redirect_to scheme rejected")
+	}
+}

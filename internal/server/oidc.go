@@ -26,9 +26,15 @@ type OIDCConfig struct {
 	// ClientID is the public client people sign in through to enroll. Unset
 	// disables enrollment.
 	ClientID string `json:"clientId,omitempty"`
+	// HydraAdminURL is the optional Ory Hydra Admin API base URL enabling
+	// attest's native /auth/login, /auth/consent, and /auth/logout handlers.
+	HydraAdminURL string `json:"hydraAdminUrl,omitempty"`
 	// KratosAdminURL is the optional Ory Kratos Admin API base URL for reading
 	// admin-managed metadata_public.groups during sign-in fallback and sync.
 	KratosAdminURL string `json:"kratosAdminUrl,omitempty"`
+	// KratosPublicURL is the optional Ory Kratos Public API base URL enabling
+	// attest's native /auth/login browser UI (forms POST directly to Kratos).
+	KratosPublicURL string `json:"kratosPublicUrl,omitempty"`
 }
 
 func (c OIDCConfig) withDefaults() OIDCConfig {

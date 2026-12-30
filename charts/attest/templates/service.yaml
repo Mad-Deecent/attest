@@ -11,5 +11,15 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
+    {{- if .Values.ory.bundled.enabled }}
+    - name: hydra-public
+      port: {{ .Values.ory.bundled.hydra.publicPort }}
+      targetPort: hydra-public
+      protocol: TCP
+    - name: kratos-public
+      port: {{ .Values.ory.bundled.kratos.publicPort }}
+      targetPort: kratos-public
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "attest.selectorLabels" . | nindent 4 }}

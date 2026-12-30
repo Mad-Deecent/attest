@@ -65,6 +65,14 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 			return Result{}, err
 		}
 	}
+	var kratosPubURL *url.URL
+	var kratosPubBase string
+	if strings.TrimSpace(req.KratosPublicURL) != "" {
+		kratosPubURL, kratosPubBase, err = parseBaseURL(req.KratosPublicURL, "kratosPublicUrl")
+		if err != nil {
+			return Result{}, err
+		}
+	}
 
 	clientID := strings.TrimSpace(req.ClientID)
 	if clientID == "" {
@@ -97,6 +105,7 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return res, err
 		}
+		res.HydraAdminURL = adminBase
 		res.Changes = append(res.Changes, change)
 	}
 
@@ -111,6 +120,20 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 			Name:   kratosURL.Host,
 			Action: "found",
 			Note:   "verified Ory Kratos Admin API (groups read from metadata_public.groups)",
+		})
+	}
+
+	if kratosPubBase != "" {
+		kp := KratosPublicClient{BaseURL: kratosPubBase, Client: httpClient}
+		if err := kp.Verify(ctx); err != nil {
+			return res, err
+		}
+		res.KratosPublicURL = kratosPubBase
+		res.Changes = append(res.Changes, Change{
+			Object: "auth-ui",
+			Name:   kratosPubURL.Host,
+			Action: "found",
+			Note:   "verified Ory Kratos Public API for native /auth login",
 		})
 	}
 

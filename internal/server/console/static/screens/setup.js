@@ -248,6 +248,7 @@ function view(s) {
       <dl class="kv"><dt>Public address</dt><dd>${s.settings.publicUrl}</dd>
         <dt>Identity provider</dt><dd>${providerLabel(p)} at ${host(p.issuer || '')}${realm ? html`, realm ${realm}` : ''}</dd>
         ${p.kratosAdminUrl ? html`<dt>Directory</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}
+        ${p.kratosPublicUrl ? html`<dt>Built-in login UI</dt><dd><code>${p.kratosPublicUrl}</code></dd>` : ''}
         <dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>
         <dt>Admin role required</dt><dd><code>${role}</code></dd></dl>
       ${who}

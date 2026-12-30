@@ -15,5 +15,13 @@ attest has been deployed.
    Then visit http://127.0.0.1:{{ .Values.service.port }}/
 {{- end }}
 
-3. Enter the setup code, confirm the public URL, and connect your identity provider (Keycloak one-step setup or generic OIDC).
+3. Enter the setup code, confirm the public URL, and connect your identity provider (Keycloak, Ory, or generic OIDC).
    Once setup is complete, the setup code is disabled and stored state persists at {{ .Values.attest.dataFile }}.
+{{- if .Values.ory.bundled.enabled }}
+
+4. Bundled Ory sidecars are enabled (loopback-only admin ports inside the pod):
+   - Hydra public URL:  {{ .Values.ory.bundled.hydraPublicUrl }}
+   - Hydra admin URL:   http://127.0.0.1:{{ .Values.ory.bundled.hydra.adminPort }}
+   - Kratos public URL: {{ .Values.ory.bundled.kratosPublicUrl }}
+   - Kratos admin URL:  http://127.0.0.1:{{ .Values.ory.bundled.kratos.adminPort }}
+{{- end }}

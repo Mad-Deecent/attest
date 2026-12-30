@@ -1,0 +1,465 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"errors"
+	"html/template"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/mad-deecent/attest/internal/provider"
+)
+
+//go:embed auth
+var authFiles embed.FS
+
+var (
+	authStatic, _ = fs.Sub(authFiles, "auth/static")
+	authTemplate  = template.Must(template.ParseFS(authFiles, "auth/auth.html"))
+)
+
+const (
+	oryLoginCookie = "attest_ory_login"
+	authCSRFCookie = "attest_auth_csrf"
+	authCookieTTL  = 10 * time.Minute
+)
+
+type authView struct {
+	Screen      string
+	Title       string
+	Error       string
+	Method      string
+	Action      string
+	Messages    []provider.KratosUIMessage
+	Nodes       []provider.KratosUINode
+	ClientLabel string
+	Account     string
+	Scopes      []string
+	CSRF        string
+	Challenge   string
+}
+
+func (s *Server) authRoutes(mux *http.ServeMux) {
+	mux.Handle("GET /auth/static/", authStaticHeaders(http.StripPrefix("/auth/static/", noListing(http.FileServerFS(authStatic)))))
+	mux.Handle("GET /auth/login", s.canonical(http.HandlerFunc(s.oryLogin)))
+	mux.Handle("GET /auth/consent", s.canonical(http.HandlerFunc(s.oryConsentGet)))
+	mux.Handle("POST /auth/consent", s.canonical(http.HandlerFunc(s.oryConsentPost)))
+	mux.Handle("GET /auth/logout", s.canonical(http.HandlerFunc(s.oryLogoutGet)))
+	mux.Handle("POST /auth/logout", s.canonical(http.HandlerFunc(s.oryLogoutPost)))
+	mux.Handle("GET /auth/error", s.canonical(http.HandlerFunc(s.oryError)))
+}
+
+func authStaticHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrigin string, v authView) {
+	formAction := "'self'"
+	if formActionOrigin != "" {
+		formAction += " " + formActionOrigin
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action "+formAction+"; frame-ancestors 'none'")
+	w.WriteHeader(status)
+	if err := authTemplate.Execute(w, v); err != nil {
+		log.Printf("auth: render %s: %v", v.Screen, err)
+	}
+}
+
+func (s *Server) renderAuthError(w http.ResponseWriter, status int, msg string) {
+	s.writeAuthPage(w, status, "", authView{
+		Screen: "error",
+		Title:  "Authentication error · attest",
+		Error:  msg,
+	})
+}
+
+func (l *live) oryAuthClients() (hydra provider.HydraFlowClient, kratosPub provider.KratosPublicClient, ok bool) {
+	if l.oidc == nil || l.oidc.cfg.HydraAdminURL == "" || l.oidc.cfg.KratosPublicURL == "" {
+		return hydra, kratosPub, false
+	}
+	return provider.HydraFlowClient{BaseURL: l.oidc.cfg.HydraAdminURL, Client: providerClient},
+		provider.KratosPublicClient{BaseURL: l.oidc.cfg.KratosPublicURL, Client: providerClient},
+		true
+}
+
+// oryCookieHeader extracts only Kratos cookies (ory_* and csrf_token*) so
+// attest's own session/CSRF cookies are never forwarded to Kratos.
+func oryCookieHeader(r *http.Request) string {
+	var parts []string
+	for _, c := range r.Cookies() {
+		if strings.HasPrefix(c.Name, "ory_") || strings.HasPrefix(c.Name, "csrf_token") {
+			parts = append(parts, c.Name+"="+c.Value)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func setAuthCookie(w http.ResponseWriter, l *live, name, value string, sameSite http.SameSite, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/auth",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   l.secure(),
+		SameSite: sameSite,
+	})
+}
+
+func originOfURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
+	l := s.cur()
+	hydra, kratosPub, ok := l.oryAuthClients()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	q := r.URL.Query()
+	kratosCookies := oryCookieHeader(r)
+
+	if challenge := q.Get("login_challenge"); challenge != "" {
+		loginReq, err := hydra.GetLoginRequest(ctx, challenge)
+		if err != nil {
+			log.Printf("ory auth: get login request: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to read the sign-in request. Please try again.")
+			return
+		}
+		if loginReq.Skip && loginReq.Subject != "" {
+			redir, err := hydra.AcceptLoginRequest(ctx, challenge, loginReq.Subject, true, 3600)
+			if err != nil {
+				log.Printf("ory auth: accept skipped login: %v", err)
+				s.renderAuthError(w, http.StatusBadGateway, "Unable to complete sign-in. Please try again.")
+				return
+			}
+			setAuthCookie(w, l, oryLoginCookie, "", http.SameSiteLaxMode, -1)
+			http.Redirect(w, r, redir, http.StatusFound)
+			return
+		}
+		sess, active, err := kratosPub.WhoAmI(ctx, kratosCookies)
+		if err != nil {
+			log.Printf("ory auth: kratos whoami: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to verify your identity session right now.")
+			return
+		}
+		if active {
+			redir, err := hydra.AcceptLoginRequest(ctx, challenge, sess.Identity.ID, true, 3600)
+			if err != nil {
+				log.Printf("ory auth: accept login: %v", err)
+				s.renderAuthError(w, http.StatusBadGateway, "Unable to complete sign-in. Please try again.")
+				return
+			}
+			setAuthCookie(w, l, oryLoginCookie, "", http.SameSiteLaxMode, -1)
+			http.Redirect(w, r, redir, http.StatusFound)
+			return
+		}
+		if l.public == nil {
+			s.renderAuthError(w, http.StatusConflict, "Public URL must be configured before Ory browser sign-in.")
+			return
+		}
+		setAuthCookie(w, l, oryLoginCookie, challenge, http.SameSiteLaxMode, int(authCookieTTL.Seconds()))
+		returnTo := l.public.String() + "/auth/login?login_challenge=" + url.QueryEscape(challenge)
+		target := strings.TrimRight(l.oidc.cfg.KratosPublicURL, "/") + "/self-service/login/browser?return_to=" + url.QueryEscape(returnTo)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
+	if flowID := q.Get("flow"); flowID != "" {
+		flow, err := kratosPub.GetLoginFlow(ctx, flowID, kratosCookies)
+		if errors.Is(err, provider.ErrNotFound) {
+			s.renderAuthError(w, http.StatusGone, "That sign-in form has expired. Please start sign-in again.")
+			return
+		}
+		if err != nil {
+			log.Printf("ory auth: get login flow: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to load the sign-in form right now.")
+			return
+		}
+		s.writeAuthPage(w, http.StatusOK, originOfURL(l.oidc.cfg.KratosPublicURL), authView{
+			Screen:   "login",
+			Title:    "Sign in · attest",
+			Method:   flow.Method,
+			Action:   flow.Action,
+			Messages: flow.Messages,
+			Nodes:    flow.Nodes,
+		})
+		return
+	}
+
+	s.renderAuthError(w, http.StatusBadRequest, "Missing login challenge or flow.")
+}
+
+func (l *live) buildOryConsentSession(ctx context.Context, subject string) (provider.HydraConsentSession, string, error) {
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+		return provider.HydraConsentSession{}, subject, nil
+	}
+	ident, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).GetIdentity(ctx, subject)
+	if err != nil {
+		return provider.HydraConsentSession{}, "", err
+	}
+	groups := ident.Groups
+	if groups == nil {
+		groups = []string{}
+	}
+	idClaims := map[string]any{"groups": groups}
+	if ident.DisplayName != "" {
+		idClaims["name"] = ident.DisplayName
+	}
+	if ident.Email != "" {
+		idClaims["email"] = ident.Email
+	}
+	account := ident.Email
+	if account == "" {
+		account = ident.DisplayName
+	}
+	return provider.HydraConsentSession{
+		IDToken:     idClaims,
+		AccessToken: map[string]any{"groups": groups},
+	}, account, nil
+}
+
+func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
+	l := s.cur()
+	hydra, _, ok := l.oryAuthClients()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	challenge := r.URL.Query().Get("consent_challenge")
+	if challenge == "" {
+		s.renderAuthError(w, http.StatusBadRequest, "Missing consent challenge.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	req, err := hydra.GetConsentRequest(ctx, challenge)
+	if err != nil {
+		log.Printf("ory auth: get consent request: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to read the consent request. Please try again.")
+		return
+	}
+	sessClaims, account, err := l.buildOryConsentSession(ctx, req.Subject)
+	if err != nil {
+		log.Printf("ory auth: kratos identity lookup for consent failed: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify identity permissions right now.")
+		return
+	}
+	if req.Skip {
+		redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
+			GrantScope:               req.RequestedScope,
+			GrantAccessTokenAudience: req.RequestedAccessTokenAudience,
+			Remember:                 true,
+			RememberFor:              3600,
+			Session:                  sessClaims,
+		})
+		if err != nil {
+			log.Printf("ory auth: accept skipped consent: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to complete authorization. Please try again.")
+			return
+		}
+		http.Redirect(w, r, redir, http.StatusFound)
+		return
+	}
+	clientLabel := req.Client.ClientName
+	if clientLabel == "" {
+		clientLabel = req.Client.ClientID
+	}
+	csrf := randomToken()
+	setAuthCookie(w, l, authCSRFCookie, csrf, http.SameSiteStrictMode, int(authCookieTTL.Seconds()))
+	s.writeAuthPage(w, http.StatusOK, "", authView{
+		Screen:      "consent",
+		Title:       "Authorize · attest",
+		ClientLabel: clientLabel,
+		Account:     account,
+		Scopes:      req.RequestedScope,
+		CSRF:        csrf,
+		Challenge:   challenge,
+	})
+}
+
+func checkAuthCSRF(r *http.Request) bool {
+	c, err := r.Cookie(authCSRFCookie)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	tok := r.PostFormValue("csrf")
+	return tok != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(tok)) == 1
+}
+
+func (s *Server) oryConsentPost(w http.ResponseWriter, r *http.Request) {
+	l := s.cur()
+	hydra, _, ok := l.oryAuthClients()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		s.renderAuthError(w, http.StatusBadRequest, "Invalid consent form submission.")
+		return
+	}
+	if !checkAuthCSRF(r) {
+		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+		s.renderAuthError(w, http.StatusForbidden, "This authorization form has expired. Please try signing in again.")
+		return
+	}
+	setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+
+	challenge := r.PostFormValue("challenge")
+	if challenge == "" {
+		s.renderAuthError(w, http.StatusBadRequest, "Missing consent challenge.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	req, err := hydra.GetConsentRequest(ctx, challenge)
+	if err != nil {
+		log.Printf("ory auth: get consent request on submit: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify the consent request. Please try again.")
+		return
+	}
+	if r.PostFormValue("action") != "accept" {
+		redir, err := hydra.RejectConsentRequest(ctx, challenge, "access_denied", "user denied consent")
+		if err != nil {
+			log.Printf("ory auth: reject consent: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to cancel authorization.")
+			return
+		}
+		http.Redirect(w, r, redir, http.StatusFound)
+		return
+	}
+	// Intersect submitted scopes with Hydra's requested scopes; never trust client additions.
+	submitted := r.PostForm["grant_scope"]
+	var granted []string
+	for _, sc := range req.RequestedScope {
+		if sc == "openid" || slices.Contains(submitted, sc) {
+			granted = append(granted, sc)
+		}
+	}
+	sessClaims, _, err := l.buildOryConsentSession(ctx, req.Subject)
+	if err != nil {
+		log.Printf("ory auth: kratos identity lookup on consent submit failed: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify identity permissions right now.")
+		return
+	}
+	redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
+		GrantScope:               granted,
+		GrantAccessTokenAudience: req.RequestedAccessTokenAudience,
+		Remember:                 true,
+		RememberFor:              3600,
+		Session:                  sessClaims,
+	})
+	if err != nil {
+		log.Printf("ory auth: accept consent: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to complete authorization. Please try again.")
+		return
+	}
+	http.Redirect(w, r, redir, http.StatusFound)
+}
+
+func (s *Server) oryLogoutGet(w http.ResponseWriter, r *http.Request) {
+	l := s.cur()
+	hydra, _, ok := l.oryAuthClients()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	challenge := r.URL.Query().Get("logout_challenge")
+	if challenge == "" {
+		s.renderAuthError(w, http.StatusBadRequest, "Missing logout challenge.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := hydra.GetLogoutRequest(ctx, challenge); err != nil {
+		log.Printf("ory auth: get logout request: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to read the sign-out request.")
+		return
+	}
+	csrf := randomToken()
+	setAuthCookie(w, l, authCSRFCookie, csrf, http.SameSiteStrictMode, int(authCookieTTL.Seconds()))
+	s.writeAuthPage(w, http.StatusOK, "", authView{
+		Screen:    "logout",
+		Title:     "Sign out · attest",
+		CSRF:      csrf,
+		Challenge: challenge,
+	})
+}
+
+func (s *Server) oryLogoutPost(w http.ResponseWriter, r *http.Request) {
+	l := s.cur()
+	hydra, _, ok := l.oryAuthClients()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		s.renderAuthError(w, http.StatusBadRequest, "Invalid sign-out form submission.")
+		return
+	}
+	if !checkAuthCSRF(r) {
+		setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+		s.renderAuthError(w, http.StatusForbidden, "This sign-out form has expired. Please try again.")
+		return
+	}
+	setAuthCookie(w, l, authCSRFCookie, "", http.SameSiteStrictMode, -1)
+
+	challenge := r.PostFormValue("challenge")
+	if challenge == "" {
+		s.renderAuthError(w, http.StatusBadRequest, "Missing logout challenge.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if r.PostFormValue("action") != "accept" {
+		if err := hydra.RejectLogoutRequest(ctx, challenge); err != nil {
+			log.Printf("ory auth: reject logout: %v", err)
+			s.renderAuthError(w, http.StatusBadGateway, "Unable to cancel sign-out.")
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	redir, err := hydra.AcceptLogoutRequest(ctx, challenge)
+	if err != nil {
+		log.Printf("ory auth: accept logout: %v", err)
+		s.renderAuthError(w, http.StatusBadGateway, "Unable to complete sign-out.")
+		return
+	}
+	http.Redirect(w, r, redir, http.StatusFound)
+}
+
+func (s *Server) oryError(w http.ResponseWriter, _ *http.Request) {
+	s.renderAuthError(w, http.StatusOK, "Sign-in could not be completed. Please try again.")
+}
