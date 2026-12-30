@@ -2,6 +2,9 @@ package integration
 
 import (
 	"context"
+	"errors"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +76,62 @@ type Connector interface {
 	Kind() string
 	Test(ctx context.Context, cfg ConnectionConfig) (ProbeResult, error)
 	Discover(ctx context.Context, cfg ConnectionConfig) (DiscoverySnapshot, error)
+}
+
+// AudioStreamInfo holds a dynamically resolved live audio stream URL returned
+// by a StreamResolver. URL may contain vendor stream tokens and must never be
+// persisted in attest.json, logged, or returned to browsers.
+type AudioStreamInfo struct {
+	URL     string
+	Quality string
+}
+
+// StreamResolver is an optional Connector capability for resolving a camera's
+// live RTSP/RTSPS audio stream on demand for an authenticated voice producer.
+type StreamResolver interface {
+	ResolveAudioStream(ctx context.Context, cfg ConnectionConfig, deviceID string) (AudioStreamInfo, error)
+}
+
+// ValidateAudioStreamURL validates an operator-supplied explicit audio stream
+// relay reference. Empty string is allowed (meaning auto-resolve via a
+// StreamResolver or unconfigured). Only non-secret rtsp:// relay URLs (no
+// credentials, query string, or fragment) are accepted so stream tokens are
+// never stored in attest.json or exposed to browsers. Direct rtsps:// streams
+// carrying vendor tokens are resolved dynamically by StreamResolver instead.
+func ValidateAudioStreamURL(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return errors.New("audio stream URL must not contain whitespace or control characters")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return errors.New("audio stream URL is not a valid URL")
+	}
+	if u.Scheme != "rtsp" {
+		return errors.New("explicit audio stream URL must be a non-secret rtsp:// relay URL (use auto-resolve for rtsps://)")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("audio stream URL must include a hostname")
+	}
+	if u.User != nil {
+		return errors.New("audio stream URL must not embed credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("audio stream URL must not include query parameters or fragments")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return errors.New("audio stream URL port must be between 1 and 65535")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("audio stream URL port must be between 1 and 65535")
+		}
+	}
+	return nil
 }
 
 // ConnectorRegistry maps integration kinds to their Connector implementations.

@@ -161,6 +161,37 @@ class Attest:
                 raise AttestError(e.code, raw.decode(errors="replace")[:200]) from None
         raise AssertionError("unreachable")
 
+    def _get(self, path: str) -> tuple[int, Any]:
+        for attempt in (0, 1):
+            req = urllib.request.Request(
+                self.base + path, method="GET",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {self.creds.token()}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    raw = r.read()
+                    return r.status, (json.loads(raw) if raw else None)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0 and isinstance(self.creds, ClientCredentials):
+                    self.creds.invalidate()
+                    continue
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    raise AttestError(e.code, parsed["error"], reported=True) from None
+                raise AttestError(e.code, raw.decode(errors="replace")[:200]) from None
+        raise AssertionError("unreachable")
+
+    def list_voice_streams(self) -> list[dict[str, Any]]:
+        """Fetch live Voice Bolt-on stream targets from attest."""
+        status, body = self._get("/v1/producers/voice/streams")
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("streams"), list):
+            raise AttestError(status, "unexpected voice streams response")
+        return list(body["streams"])
+
     def post_evidence(self, payload: dict[str, Any]) -> None:
         self._post("/v1/evidence", payload)
 

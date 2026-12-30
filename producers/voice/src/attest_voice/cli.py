@@ -1,11 +1,13 @@
-"""attest-voice: enroll | forget | run | serve | fit-calibration"""
+"""attest-voice: enroll | forget | run | watch | serve | fit-calibration"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import signal
 import sys
+import threading
 from collections import defaultdict
 from pathlib import Path
 
@@ -67,6 +69,55 @@ def cmd_run(cfg: Config, a: argparse.Namespace) -> int:
     return 0
 
 
+def _build_supervisor(cfg: Config, models, store, *, attest, lock: threading.Lock):  # type: ignore[no-untyped-def]
+    from .stream import StreamSupervisor, StreamTarget
+
+    static = [
+        StreamTarget(
+            camera_id=s.camera_id,
+            zone=s.zone,
+            url=s.url,
+            allow_self_signed_tls=s.allow_self_signed_tls,
+            integration_id=s.integration_id,
+        )
+        for s in cfg.streams
+    ]
+    return StreamSupervisor(
+        cfg.load_calibration(),
+        store,
+        models,
+        attest=attest,
+        static_streams=static,
+        ttl=cfg.ttl_seconds,
+        model_lock=lock,
+        silence_retire_seconds=cfg.silence_retire_seconds,
+        emit_interval_seconds=cfg.emit_interval_seconds,
+        min_emit_seconds=cfg.min_emit_seconds,
+        max_utterance_seconds=cfg.max_utterance_seconds,
+        sync_interval_seconds=cfg.sync_interval_seconds,
+    )
+
+
+def cmd_watch(cfg: Config, a: argparse.Namespace) -> int:
+    from .store import Store
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    lock = threading.Lock()
+    stop_event = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop_event.set())
+
+    attest = None if a.dry_run else cfg.attest()
+    sup = _build_supervisor(cfg, _models(cfg), Store(cfg.data_dir), attest=attest, lock=lock)
+    sup.start(sync_from_attest=bool(a.sync_from_attest or cfg.sync_streams) and not a.dry_run)
+    try:
+        while not stop_event.wait(0.5):
+            pass
+    finally:
+        sup.stop()
+    return 0
+
+
 def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
     from .models import EMBEDDING_MODEL
     from .server import EnrollService, serve
@@ -77,9 +128,25 @@ def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
         logging.getLogger("attest_voice").warning(
             "enroll.minVoicedSeconds is %g; voiceprints from under %g s of speech are unreliable",
             cfg.min_enroll_seconds, RECOMMENDED_MIN_ENROLL_SECONDS)
-    svc = EnrollService(cfg.attest(), _models(cfg), Store(cfg.data_dir), model=EMBEDDING_MODEL,
-                       min_seconds=cfg.min_enroll_seconds, cors_origin=cfg.cors_origin, max_body=cfg.max_body_bytes)
-    serve(svc, a.listen or cfg.listen)
+    lock = threading.Lock()
+    models = _models(cfg)
+    store = Store(cfg.data_dir)
+    attest = cfg.attest()
+    svc = EnrollService(attest, models, store, model=EMBEDDING_MODEL,
+                       min_seconds=cfg.min_enroll_seconds, cors_origin=cfg.cors_origin,
+                       max_body=cfg.max_body_bytes, lock=lock)
+    stop_event = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop_event.set())
+    sup = None
+    if a.watch or cfg.streams or a.sync_from_attest or cfg.sync_streams:
+        sup = _build_supervisor(cfg, models, store, attest=attest, lock=lock)
+        sup.start(sync_from_attest=bool(a.sync_from_attest or cfg.sync_streams))
+    try:
+        serve(svc, a.listen or cfg.listen, stop_event=stop_event)
+    finally:
+        if sup is not None:
+            sup.stop()
     return 0
 
 
@@ -157,8 +224,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--scores", action="store_true", help="include raw cosine scores in evidence events")
     r.set_defaults(fn=cmd_run)
 
-    s = sub.add_parser("serve", help="run the browser enrollment endpoint")
+    w = sub.add_parser("watch", help="watch live RTSP/RTSPS camera audio streams for Voice Bolt-on")
+    w.add_argument("--dry-run", action="store_true", help="do not contact attest")
+    w.add_argument("--sync-from-attest", action="store_true", help="poll GET /v1/producers/voice/streams from attest")
+    w.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("serve", help="run the browser enrollment endpoint (and optional live stream watcher)")
     s.add_argument("--listen", default="")
+    s.add_argument("--watch", action="store_true", help="also watch configured or synced RTSP/RTSPS camera streams")
+    s.add_argument("--sync-from-attest", action="store_true", help="poll GET /v1/producers/voice/streams from attest")
     s.set_defaults(fn=cmd_serve)
 
     c = sub.add_parser("fit-calibration", help="fit a score->LLR calibration from labeled trials")

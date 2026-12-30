@@ -21,6 +21,18 @@ jobs:
       - run: go vet ./...
       - run: go test -count=1 -race ./...
 
+  voice-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Run attest-voice pytest suite
+        working-directory: producers/voice
+        run: uv run pytest -q
+
   helm-lint:
     runs-on: ubuntu-latest
     steps:
@@ -132,6 +144,24 @@ jobs:
           assert env["valueFrom"]["secretKeyRef"]["key"] == "secretsKey"
           print("attest.secrets.existingSecret secretKeyRef verified")
           PY
+      - name: Verify optional enroll.voiceUrl / enroll.voiceProducer env rendering
+        run: |
+          helm template attest charts/attest \
+            --set enroll.voiceUrl=https://voice.example.com \
+            --set enroll.voiceProducer=voice-1 > /tmp/voice-env.yaml
+          python3 - <<'PY'
+          import yaml
+          default_docs = [d for d in yaml.safe_load_all(open("/tmp/default.yaml")) if d]
+          dc = next(d for d in default_docs if d["kind"] == "Deployment")["spec"]["template"]["spec"]["containers"][0]
+          assert not dc.get("env"), f"default env should be empty, got {dc.get('env')}"
+
+          docs = [d for d in yaml.safe_load_all(open("/tmp/voice-env.yaml")) if d]
+          c = next(d for d in docs if d["kind"] == "Deployment")["spec"]["template"]["spec"]["containers"][0]
+          envs = {e["name"]: e.get("value") for e in c["env"]}
+          assert envs["ATTEST_ENROLL_VOICE_URL"] == "https://voice.example.com"
+          assert envs["ATTEST_ENROLL_VOICE_PRODUCER"] == "voice-1"
+          print("enroll.voiceUrl / enroll.voiceProducer rendering verified")
+          PY
 
   playwright-uat:
     runs-on: ubuntu-latest
@@ -170,3 +200,8 @@ jobs:
           context: .
           push: false
           tags: attest:ci
+      - uses: docker/build-push-action@v6
+        with:
+          context: producers/voice
+          push: false
+          tags: attest-voice:ci

@@ -21,7 +21,7 @@ import { href } from '../lib/router.js';
  *   allowSelfSignedTls?: boolean, apiKeyConfigured?: boolean, webhookSecretConfigured?: boolean,
  *   secretsKeyReady?: boolean, calibration?: string, mode: string, enrollUrl?: string, erasureHook?: string,
  *   devices?: Device[], ignoredDeviceIds?: string[], cameras?: Camera[], aliases?: SourceAlias[],
- *   discovery?: DiscoveryStatus, stream?: StreamStatus }} Integration
+ *   discovery?: DiscoveryStatus, stream?: StreamStatus, streamResolveSupported?: boolean }} Integration
  * @typedef {{ zone: string, faceSources: string[], voiceSources: string[], maxBand: string, hasAnchor: boolean }} Coverage
  * @typedef {{ id: string, displayName: string, roles: string[] }} Person
  */
@@ -290,12 +290,13 @@ function integrationDetail(ig) {
     <div class="sec mt-16">
       <h3>Cameras &amp; voice bolt-on (${cams.length})</h3>
       ${cams.length ? html`<table class="glue-table">
-        <thead><tr><th>Camera</th><th>Zone</th><th>Capabilities</th><th>Voice bolt-on</th></tr></thead>
+        <thead><tr><th>Camera</th><th>Zone</th><th>Capabilities</th><th>Voice bolt-on</th><th>Audio stream</th></tr></thead>
         <tbody>${cams.map((c, i) => html`<tr>
           <td><span class="small strong">${c.name || c.id}</span><span class="small dim mono block-sub">${c.id}</span></td>
           <td><input class="inline-sel" data-cam-zone="${i}" value="${c.zone}"></td>
           <td>${c.faceRec ? html`<span class="pill ok">face</span>` : html`<span class="pill">no face</span>`}</td>
           <td><label class="glue-chk"><input type="checkbox" data-cam-voice="${i}" ${c.voiceBolton ? raw('checked') : ''}><span>${c.voiceBolton ? 'on' : 'off'}</span></label></td>
+          <td><input class="inline-sel mono-in" data-cam-stream="${i}" value="${c.audioStream || ''}" placeholder="${ig.streamResolveSupported ? 'auto (Protect RTSPS)' : 'rtsp://go2rtc:8554/...'}" aria-label="Audio stream relay URL for ${c.name || c.id}"></td>
         </tr>`)}</tbody>
       </table>` : html`<p class="small dim">No cameras synced yet.</p>`}
       <form id="add-cam-form" class="mt-8">
@@ -401,6 +402,13 @@ function wire(root) {
     const idx = Number(inp.getAttribute('data-cam-zone'));
     const next = JSON.parse(JSON.stringify(sel.cameras || []));
     next[idx].zone = /** @type {HTMLInputElement} */ (inp).value.trim();
+    try { await putJSON(`/v1/integrations/${encodeURIComponent(sel.id)}/cameras`, { cameras: next }); await load(); }
+    catch (err) { st.actionErr = plain(err); draw(); }
+  }));
+  root.querySelectorAll('[data-cam-stream]').forEach((inp) => inp.addEventListener('change', async () => {
+    const idx = Number(inp.getAttribute('data-cam-stream'));
+    const next = JSON.parse(JSON.stringify(sel.cameras || []));
+    next[idx].audioStream = /** @type {HTMLInputElement} */ (inp).value.trim();
     try { await putJSON(`/v1/integrations/${encodeURIComponent(sel.id)}/cameras`, { cameras: next }); await load(); }
     catch (err) { st.actionErr = plain(err); draw(); }
   }));

@@ -70,6 +70,12 @@ func main() {
 	}
 
 	cfg.SecretsKey = os.Getenv("ATTEST_SECRETS_KEY")
+	if v := os.Getenv("ATTEST_ENROLL_VOICE_URL"); v != "" && cfg.Enroll.VoiceURL == "" {
+		cfg.Enroll.VoiceURL = v
+	}
+	if v := os.Getenv("ATTEST_ENROLL_VOICE_PRODUCER"); v != "" && cfg.Enroll.VoiceProducer == "" {
+		cfg.Enroll.VoiceProducer = v
+	}
 	if rawInterval := os.Getenv("ATTEST_DISCOVERY_INTERVAL"); rawInterval != "" {
 		d, err := time.ParseDuration(rawInterval)
 		if err != nil || d <= 0 {
