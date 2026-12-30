@@ -84,3 +84,112 @@ func TestOpenFGAClientContextPushdownAndFailClosed(t *testing.T) {
 		t.Fatalf("expected incomplete enabled FGA to fail closed, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestOryKetoClientAllowDenyAndFailClosed(t *testing.T) {
+	var seen map[string]any
+	status := http.StatusOK
+	body := `{"allowed":true}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/relation-tuples/check" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&seen)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	base := NewRBAC(Policy{
+		Roles:       map[string][]string{"ops": {"vault.unlock"}},
+		Assignments: map[string][]string{"maya": {"ops"}},
+	})
+	authz := &CompositeAuthorizer{
+		Base: base,
+		Rules: map[string]PermissionRule{
+			"vault.unlock": {
+				FGA: &FGARule{
+					Enabled:     true,
+					Engine:      "ory-keto",
+					Endpoint:    srv.URL,
+					ObjectType:  "vault",
+					Relation:    "operator",
+					ResourceTpl: "vault:{zone}",
+				},
+			},
+		},
+	}
+
+	// 200 allowed:true
+	ok, err := authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
+	if err != nil || !ok {
+		t.Fatalf("expected allowed=true, got ok=%v err=%v", ok, err)
+	}
+	if seen["namespace"] != "vault" || seen["object"] != "vault-door" || seen["relation"] != "operator" || seen["subject_id"] != "user:maya" {
+		t.Fatalf("unexpected keto payload: %+v", seen)
+	}
+
+	// 403 allowed:false (standard Keto deny)
+	status = http.StatusForbidden
+	body = `{"allowed":false}`
+	ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
+	if err != nil || ok {
+		t.Fatalf("expected clean deny on 403 allowed=false, got ok=%v err=%v", ok, err)
+	}
+
+	// 200 allowed:false
+	status = http.StatusOK
+	body = `{"allowed":false}`
+	ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
+	if err != nil || ok {
+		t.Fatalf("expected deny on 200 allowed=false, got ok=%v err=%v", ok, err)
+	}
+
+	// 403 allowed:true must fail closed with error
+	status = http.StatusForbidden
+	body = `{"allowed":true}`
+	ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"})
+	if err == nil || ok {
+		t.Fatalf("expected fail-closed error on contradictory 403 allowed=true, got ok=%v err=%v", ok, err)
+	}
+
+	// 500 and invalid JSON fail closed
+	status = http.StatusInternalServerError
+	body = `{"error":"boom"}`
+	if ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"}); err == nil || ok {
+		t.Fatalf("expected fail-closed on 500, got ok=%v err=%v", ok, err)
+	}
+	status = http.StatusOK
+	body = `not-json`
+	if ok, err = authz.CheckWithContext("maya", "vault.unlock", "", map[string]any{"zone": "vault-door"}); err == nil || ok {
+		t.Fatalf("expected fail-closed on invalid JSON, got ok=%v err=%v", ok, err)
+	}
+
+	// Unsupported engine fails closed in both CompositeAuthorizer and Policy.Validate.
+	bad := &CompositeAuthorizer{
+		Base:  base,
+		Rules: map[string]PermissionRule{"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "spicedb", Endpoint: srv.URL}}},
+	}
+	if ok, err = bad.CheckWithContext("maya", "vault.unlock", "", nil); err == nil || ok {
+		t.Fatalf("expected unsupported engine to fail closed, got ok=%v err=%v", ok, err)
+	}
+
+	// Policy.Validate checks engine-specific fields.
+	polValidKeto := Policy{
+		Rules: map[string]PermissionRule{"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "ory-keto", Endpoint: srv.URL, ObjectType: "vault", Relation: "operator"}}},
+	}
+	if err := polValidKeto.Validate(); err != nil {
+		t.Fatalf("expected valid keto rule, got %v", err)
+	}
+	polBadKeto := Policy{
+		Rules: map[string]PermissionRule{"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "ory-keto", Endpoint: srv.URL, ObjectType: "vault"}}},
+	}
+	if err := polBadKeto.Validate(); err == nil {
+		t.Fatal("expected keto rule missing relation to fail validation")
+	}
+	polBadEngine := Policy{
+		Rules: map[string]PermissionRule{"vault.unlock": {FGA: &FGARule{Enabled: true, Engine: "spicedb", Endpoint: srv.URL}}},
+	}
+	if err := polBadEngine.Validate(); err == nil {
+		t.Fatal("expected unsupported engine to fail validation")
+	}
+}

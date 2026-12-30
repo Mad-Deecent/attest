@@ -19,6 +19,7 @@ import (
 
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
+	"github.com/mad-deecent/attest/internal/provider"
 )
 
 // EnrollConfig configures the self-service enrollment page.
@@ -360,7 +361,8 @@ func (s *Server) finishEnroll(w http.ResponseWriter, r *http.Request, l *live, d
 		s.renderEnroll(w, r, http.StatusBadRequest, retry)
 		return
 	}
-	if err := s.rbac.SetRoles(ident.ID, l.policyRoles(claims, tok.AccessToken)); err != nil {
+	roles := l.resolvedProviderRoles(r.Context(), idt.Subject, claims, tok.AccessToken)
+	if err := s.rbac.SetRoles(ident.ID, l.filterPolicyRoles(roles)); err != nil {
 		s.renderEnroll(w, r, http.StatusInternalServerError, retry)
 		return
 	}
@@ -425,18 +427,23 @@ func finishSignIn(r *http.Request, l *live, nonce, verifier, what string) (signe
 	return signedIn{idt: idt, claims: claims, tok: tok}, http.StatusOK
 }
 
-// policyRoles reads the provider's roles for the person signing in and keeps
-// those the policy defines. Keycloak puts realm roles in the access token by
-// default, so it is the fallback when the ID token has no roles claim.
-func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string {
+// filterPolicyRoles keeps only roles defined in policy, deduplicated and sorted.
+func (l *live) filterPolicyRoles(roles []string) []string {
 	var kept []string
-	for _, role := range l.providerRoles(idClaims, accessToken) {
+	for _, role := range roles {
 		if _, defined := l.settings.Policy.Roles[role]; defined && !slices.Contains(kept, role) {
 			kept = append(kept, role)
 		}
 	}
 	slices.Sort(kept)
 	return kept
+}
+
+// policyRoles reads the provider's roles for the person signing in and keeps
+// those the policy defines. Keycloak puts realm roles in the access token by
+// default, so it is the fallback when the ID token has no roles claim.
+func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string {
+	return l.filterPolicyRoles(l.providerRoles(idClaims, accessToken))
 }
 
 // providerRoles is every role the provider gave the person signing in, from
@@ -447,6 +454,26 @@ func (l *live) providerRoles(idClaims map[string]any, accessToken string) []stri
 		idClaims = unverifiedClaims(accessToken)
 	}
 	return rolesAt(idClaims, path)
+}
+
+// resolvedProviderRoles reads roles from tokens first, and when empty falls
+// back to Ory Kratos Admin metadata_public.groups if configured. Any Kratos
+// lookup failure logs and fails closed (returns nil).
+func (l *live) resolvedProviderRoles(ctx context.Context, subject string, idClaims map[string]any, accessToken string) []string {
+	if roles := l.providerRoles(idClaims, accessToken); len(roles) > 0 {
+		return roles
+	}
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" || subject == "" {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ident, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).GetIdentity(lookupCtx, subject)
+	if err != nil {
+		log.Printf("kratos group lookup failed for %s: %v", subject, err)
+		return nil
+	}
+	return ident.Groups
 }
 
 // unverifiedClaims decodes a JWT payload without checking its signature. Only

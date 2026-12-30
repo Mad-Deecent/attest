@@ -70,8 +70,20 @@ func (p Policy) Validate() error {
 	}
 	for perm, rule := range p.Rules {
 		if rule.FGA != nil && rule.FGA.Enabled {
-			if strings.TrimSpace(rule.FGA.Endpoint) == "" || strings.TrimSpace(rule.FGA.Store) == "" {
-				return fmt.Errorf("permission %q enables FGA without endpoint and store", perm)
+			if strings.TrimSpace(rule.FGA.Endpoint) == "" {
+				return fmt.Errorf("permission %q enables FGA without endpoint", perm)
+			}
+			switch strings.ToLower(strings.TrimSpace(rule.FGA.Engine)) {
+			case "", "openfga":
+				if strings.TrimSpace(rule.FGA.Store) == "" {
+					return fmt.Errorf("permission %q enables FGA without endpoint and store", perm)
+				}
+			case "ory-keto", "keto":
+				if strings.TrimSpace(rule.FGA.Relation) == "" || (strings.TrimSpace(rule.FGA.ObjectType) == "" && strings.TrimSpace(rule.FGA.Store) == "") {
+					return fmt.Errorf("permission %q enables ory-keto without relation and namespace (objectType or store)", perm)
+				}
+			default:
+				return fmt.Errorf("permission %q enables unsupported FGA engine %q", perm, rule.FGA.Engine)
 			}
 		}
 	}

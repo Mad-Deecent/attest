@@ -1,0 +1,346 @@
+package provider
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestOryGuidedOIDCMode(t *testing.T) {
+	var seen []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	res, err := Ory{Client: Client}.Connect(t.Context(), Request{
+		Kind:      "ory",
+		URL:       srv.URL,
+		PublicURL: "https://attest.example.com",
+		Roles:     []string{"attest-admin", "attest-producer", "attest-agent"},
+	})
+	if err != nil {
+		t.Fatalf("guided connect failed: %v", err)
+	}
+	if res.Issuer != srv.URL || res.ClientID != "attest-enroll" || res.RolesClaim != "groups" || res.KratosAdminURL != "" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(res.Changes) != 0 {
+		t.Fatalf("guided mode should make no provisioning changes, got %+v", res.Changes)
+	}
+	if !slices.Equal(seen, []string{"GET /.well-known/openid-configuration"}) {
+		t.Fatalf("unexpected requests: %v", seen)
+	}
+}
+
+func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
+	const adminToken = "ory-admin-SEKRIT-token"
+	var mu sync.Mutex
+	clients := map[string]map[string]any{}
+	var discAuth, kratosAuth, adminAuth string
+	var failPut bool
+
+	var pubSrv *httptest.Server
+	pubSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		discAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": pubSrv.URL})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer pubSrv.Close()
+
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		adminAuth = r.Header.Get("Authorization")
+		if adminAuth != "Bearer "+adminToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_token","error_description":"bad token"}`))
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/clients/"):
+			id := strings.TrimPrefix(r.URL.Path, "/admin/clients/")
+			c, ok := clients[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(c)
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/clients":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			clients[body["client_id"].(string)] = body
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(body)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/clients/"):
+			if failPut {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"server_error","error_hint":"db unavailable"}`))
+				return
+			}
+			id := strings.TrimPrefix(r.URL.Path, "/admin/clients/")
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			clients[id] = body
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer adminSrv.Close()
+
+	kratosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		kratosAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.URL.Path == "/admin/identities" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer kratosSrv.Close()
+
+	req := Request{
+		Kind:           "ory",
+		URL:            pubSrv.URL,
+		AdminURL:       adminSrv.URL,
+		KratosAdminURL: kratosSrv.URL,
+		Credential:     Credential{Token: adminToken},
+		PublicURL:      "https://attest.example.com",
+		Roles:          []string{"attest-admin", "attest-producer", "attest-agent"},
+	}
+
+	// 1. First connect creates the public client and verifies Kratos Admin.
+	res, err := Ory{Client: Client}.Connect(t.Context(), req)
+	if err != nil {
+		t.Fatalf("first connect failed: %v", err)
+	}
+	if res.KratosAdminURL != kratosSrv.URL || res.RolesClaim != "groups" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(res.Changes) != 3 || res.Changes[0].Object != "client" || res.Changes[0].Action != "created" ||
+		res.Changes[1].Object != "directory" || res.Changes[1].Action != "found" ||
+		res.Changes[2].Object != "role grant" || res.Changes[2].Action != "skipped" {
+		t.Fatalf("unexpected changes: %+v", res.Changes)
+	}
+	if discAuth != "" {
+		t.Fatalf("admin token leaked to discovery endpoint: %q", discAuth)
+	}
+	if kratosAuth != "" {
+		t.Fatalf("hydra admin token leaked to kratos endpoint: %q", kratosAuth)
+	}
+	if adminAuth != "Bearer "+adminToken {
+		t.Fatalf("hydra admin did not receive bearer token: %q", adminAuth)
+	}
+
+	// 2. Second connect is idempotent.
+	res2, err := Ory{Client: Client}.Connect(t.Context(), req)
+	if err != nil {
+		t.Fatalf("second connect failed: %v", err)
+	}
+	if res2.Changes[0].Action != "found" {
+		t.Fatalf("expected second connect action=found, got %+v", res2.Changes[0])
+	}
+
+	// 3. Existing public client is updated additively, preserving existing fields.
+	clients["mine"] = map[string]any{
+		"client_id":                  "mine",
+		"token_endpoint_auth_method": "none",
+		"redirect_uris":              []any{"https://other.example.com/cb"},
+		"allowed_cors_origins":       []any{"https://other.example.com"},
+		"grant_types":                []any{},
+		"response_types":             []any{},
+		"scope":                      "email",
+		"custom_keep":                "yes",
+	}
+	reqMine := req
+	reqMine.ClientID = "mine"
+	res3, err := Ory{Client: Client}.Connect(t.Context(), reqMine)
+	if err != nil {
+		t.Fatalf("additive update failed: %v", err)
+	}
+	if res3.Changes[0].Action != "updated" {
+		t.Fatalf("expected updated, got %+v", res3.Changes[0])
+	}
+	got := clients["mine"]
+	if got["custom_keep"] != "yes" {
+		t.Fatalf("additive update dropped existing field: %+v", got)
+	}
+	if !strings.Contains(got["scope"].(string), "openid") || !strings.Contains(got["scope"].(string), "profile") || !strings.Contains(got["scope"].(string), "email") {
+		t.Fatalf("unexpected scopes: %v", got["scope"])
+	}
+
+	// 4. Existing confidential client is rejected.
+	clients["secretive"] = map[string]any{
+		"client_id":                  "secretive",
+		"token_endpoint_auth_method": "client_secret_basic",
+	}
+	reqSec := req
+	reqSec.ClientID = "secretive"
+	if _, err := (Ory{Client: Client}).Connect(t.Context(), reqSec); !errors.Is(err, ErrInput) {
+		t.Fatalf("expected ErrInput for confidential client, got %v", err)
+	}
+
+	// 5. Bad bearer token never leaks in error text.
+	reqBadTok := req
+	reqBadTok.Credential = Credential{Token: "wrong-SEKRIT-value"}
+	if _, err := (Ory{Client: Client}).Connect(t.Context(), reqBadTok); err == nil || strings.Contains(err.Error(), "SEKRIT") {
+		t.Fatalf("expected sanitized auth error, got %v", err)
+	}
+
+	// 6. Partial failure: Hydra client created/found, Kratos fails -> partial changes returned.
+	kratosSrv.Close()
+	resPartial, err := Ory{Client: Client}.Connect(t.Context(), req)
+	if err == nil {
+		t.Fatal("expected error when kratos is unreachable")
+	}
+	if len(resPartial.Changes) != 1 || resPartial.Changes[0].Object != "client" {
+		t.Fatalf("expected prior hydra change preserved on partial failure, got %+v", resPartial.Changes)
+	}
+
+	// 7. PUT failure returns error hint without leaking token.
+	failPut = true
+	clients["mine"]["redirect_uris"] = []any{"https://other.example.com/cb"}
+	if _, err := (Ory{Client: Client}).Connect(t.Context(), reqMine); err == nil || !strings.Contains(err.Error(), "db unavailable") || strings.Contains(err.Error(), "SEKRIT") {
+		t.Fatalf("expected db unavailable error without secret, got %v", err)
+	}
+}
+
+func TestOryRejectsUnsupportedCredentialsAndRedirects(t *testing.T) {
+	cases := []struct {
+		name string
+		req  Request
+	}{
+		{"password", Request{URL: "https://hydra.example.com", PublicURL: "https://attest.example.com", Credential: Credential{Username: "u", Password: "p"}}},
+		{"client_credentials", Request{URL: "https://hydra.example.com", PublicURL: "https://attest.example.com", Credential: Credential{ClientID: "c", ClientSecret: "s"}}},
+		{"token_without_admin_url", Request{URL: "https://hydra.example.com", PublicURL: "https://attest.example.com", Credential: Credential{Token: "tok"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := (Ory{Client: Client}).Connect(t.Context(), tc.req); !errors.Is(err, ErrInput) {
+				t.Fatalf("expected ErrInput, got %v", err)
+			}
+		})
+	}
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("redirect target must never be contacted")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer elsewhere.Close()
+
+	var pub *httptest.Server
+	pub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": pub.URL})
+	}))
+	defer pub.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	_, err := Ory{Client: Client}.Connect(t.Context(), Request{
+		URL: pub.URL, AdminURL: redir.URL, Credential: Credential{Token: "SEKRIT"},
+		PublicURL: "https://attest.example.com",
+	})
+	if err == nil || !strings.Contains(err.Error(), "redirect (307)") || strings.Contains(err.Error(), "SEKRIT") {
+		t.Fatalf("expected safe redirect error, got %v", err)
+	}
+}
+
+func TestKratosAdminGroupsAndPagination(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("cross-origin Link header must never be followed")
+	}))
+	defer other.Close()
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin/identities/id-1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "id-1",
+				"traits": map[string]any{
+					"email":  "maya@example.com",
+					"name":   map[string]any{"first": "Maya", "last": "Lin"},
+					"groups": []string{"attest-admin", "spoofed"},
+				},
+				"metadata_public": map[string]any{
+					"groups": []any{"resident", " resident ", 123, "operator"},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/admin/identities/missing" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path == "/admin/identities" {
+			page := r.URL.Query().Get("page")
+			if page == "2" {
+				// Cross-origin next link must stop pagination cleanly.
+				w.Header().Set("Link", fmt.Sprintf(`<%s/admin/identities?page=3>; rel="next"`, other.URL))
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": "id-1", "traits": map[string]any{"email": "dup@example.com"}},
+					{"id": "id-2", "traits": map[string]any{"name": "Sam"}, "metadata_public": map[string]any{"groups": []string{"attest-admin"}}},
+				})
+				return
+			}
+			w.Header().Set("Link", `</admin/identities?page=2>; rel="next"`)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "id-1", "traits": map[string]any{"email": "maya@example.com", "groups": []string{"spoofed"}}, "metadata_public": map[string]any{"groups": []string{"resident"}}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	ka := KratosAdmin{BaseURL: srv.URL, Client: Client}
+	if err := ka.Verify(t.Context()); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	id1, err := ka.GetIdentity(t.Context(), "id-1")
+	if err != nil {
+		t.Fatalf("get identity failed: %v", err)
+	}
+	if id1.DisplayName != "Maya Lin" || id1.Email != "maya@example.com" {
+		t.Fatalf("unexpected identity display/email: %+v", id1)
+	}
+	// traits.groups MUST be ignored; metadata_public.groups trimmed, deduped, sorted.
+	if !slices.Equal(id1.Groups, []string{"operator", "resident"}) {
+		t.Fatalf("unexpected groups (must read metadata_public.groups only): %v", id1.Groups)
+	}
+	if _, err := ka.GetIdentity(t.Context(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	all, err := ka.ListIdentities(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("list identities failed: %v", err)
+	}
+	if len(all) != 2 || all[0].ID != "id-1" || all[1].ID != "id-2" || !slices.Equal(all[1].Groups, []string{"attest-admin"}) {
+		t.Fatalf("unexpected paginated list: %+v", all)
+	}
+}
