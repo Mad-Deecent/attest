@@ -9,61 +9,71 @@ import { mark, problem } from '../lib/ui.js';
 
 /**
  * @typedef {{ object: string, name: string, action: string, note?: string }} Change
- * @typedef {{ kind: 'keycloak'|'ory'|'oidc', url: string, realm: string, auth: 'oidc'|'service',
+ * @typedef {{ hydraPublicUrl: string, hydraAdminUrl: string, kratosPublicUrl?: string, kratosAdminUrl?: string }} BundledOry
+ * @typedef {{ kind: 'keycloak'|'ory'|'oidc', oryMode: 'bundled'|'existing', url: string, realm: string, auth: 'oidc'|'service',
  *   clientId: string, clientSecret: string, adminRealm: string, enrollClient: string,
  *   hydraAdminUrl: string, oryAdminToken: string, kratosAdminUrl: string, kratosPublicUrl: string, rolesClaim: string,
  *   issuer: string, oidcClient: string,
  *   checkedSteps: Record<string, boolean>, busy: boolean, error: string, changes: Change[], adminRole: string, done: boolean }} FormState
  */
 
-/** @returns {FormState} */
-export function blank(/** @type {any} */ current) {
+/** @param {any} current @param {BundledOry|null} [bundledOry] @returns {FormState} */
+export function blank(current, bundledOry = null) {
   const st = /** @type {FormState} */ ({
-    kind: 'keycloak', url: '', realm: '', auth: 'oidc', clientId: '', clientSecret: '',
+    kind: 'ory', oryMode: 'bundled', url: '', realm: '', auth: 'service', clientId: '', clientSecret: '',
     adminRealm: '', enrollClient: '',
     hydraAdminUrl: '', oryAdminToken: '', kratosAdminUrl: '', kratosPublicUrl: '', rolesClaim: '',
     issuer: '', oidcClient: '',
     checkedSteps: {}, busy: false, error: '', changes: [], adminRole: 'attest-admin', done: false,
   });
+  const norm = (/** @type {string|undefined} */ s) => (s || '').trim().replace(/\/+$/, '');
+  const applyBundled = () => {
+    if (!bundledOry) return;
+    st.url = norm(bundledOry.hydraPublicUrl);
+    st.hydraAdminUrl = norm(bundledOry.hydraAdminUrl);
+    st.kratosPublicUrl = norm(bundledOry.kratosPublicUrl);
+    st.kratosAdminUrl = norm(bundledOry.kratosAdminUrl);
+  };
   if (current) {
     st.adminRole = current.roles?.admin || st.adminRole;
     if (current.kind === 'keycloak') {
+      st.kind = 'keycloak';
+      st.auth = 'oidc';
       const m = /^(.*)\/realms\/([^/]+)\/?$/.exec(current.issuer || '');
       if (m) { st.url = m[1]; st.realm = decodeURIComponent(m[2]); }
       st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
     } else if (current.kind === 'ory') {
       st.kind = 'ory';
-      st.url = current.issuer || '';
+      st.url = norm(current.issuer);
       st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
-      if (current.hydraAdminUrl) {
-        st.auth = 'service';
-        st.hydraAdminUrl = current.hydraAdminUrl;
-      }
-      st.kratosAdminUrl = current.kratosAdminUrl || '';
-      st.kratosPublicUrl = current.kratosPublicUrl || '';
+      st.auth = current.hydraAdminUrl ? 'service' : 'oidc';
+      st.hydraAdminUrl = norm(current.hydraAdminUrl);
+      st.kratosAdminUrl = norm(current.kratosAdminUrl);
+      st.kratosPublicUrl = norm(current.kratosPublicUrl);
       st.rolesClaim = current.rolesClaim && current.rolesClaim !== 'groups' ? current.rolesClaim : '';
+      st.oryMode = bundledOry && norm(current.issuer) === norm(bundledOry.hydraPublicUrl) && norm(current.hydraAdminUrl) === norm(bundledOry.hydraAdminUrl)
+        ? 'bundled'
+        : 'existing';
     } else if (current.kind === 'oidc' || current.kind === 'config') {
       st.kind = 'oidc';
+      st.auth = 'oidc';
       st.issuer = current.issuer || '';
       st.oidcClient = current.clientId || '';
     }
+  } else {
+    applyBundled();
   }
   return st;
 }
 
-/** The issuer this form would connect, where it can tell. @param {FormState} st */
-export function issuerOf(st) {
-  if (st.kind === 'oidc') return st.issuer.trim().replace(/\/+$/, '');
-  if (st.kind === 'ory') return st.url.trim().replace(/\/+$/, '');
-  if (!st.url.trim() || !st.realm.trim()) return '';
-  return `${st.url.trim().replace(/\/+$/, '')}/realms/${encodeURIComponent(st.realm.trim())}`;
-}
-
-/** Label for the submit button matching the active mode. @param {FormState} st */
-export function submitLabel(st) {
-  if (st.busy) return (st.kind === 'keycloak' || st.kind === 'ory') && st.auth === 'service' ? 'Provisioning…' : 'Verifying…';
+/** Label for the submit button matching the active mode. @param {FormState} st @param {BundledOry|null} [bundledOry] */
+export function submitLabel(st, bundledOry = null) {
+  if (st.busy) return (st.kind === 'keycloak' || st.kind === 'ory') && st.auth === 'service' ? 'Connecting…' : 'Verifying…';
   if (st.kind === 'oidc') return 'Verify OIDC & Connect';
-  if (st.kind === 'ory') return st.auth === 'service' ? 'Provision & Connect Ory' : 'Verify OIDC & Connect';
+  if (st.kind === 'ory') {
+    if (st.oryMode === 'bundled') return 'Connect Bundled Ory';
+    return st.auth === 'service' ? 'Connect Ory' : 'Verify OIDC & Connect';
+  }
   return st.auth === 'service' ? 'Provision & Connect Keycloak' : 'Verify OIDC & Connect';
 }
 
@@ -114,10 +124,11 @@ function originOf(rawUrl) {
 
 /**
  * @param {FormState} st
- * @param {{ publicUrl: string }} ctx
+ * @param {{ publicUrl: string, bundledOry?: BundledOry|null }} ctx
  */
 export function form(st, ctx) {
-  const option = (/** @type {string} */ value, /** @type {string} */ name, /** @type {string} */ sub, on = true) => html`<li><label class="${on ? '' : 'off'}"><input type="radio" name="idp-kind" data-kind="${value}" value="${value}" ${st.kind === value ? raw('checked') : ''} ${on ? '' : raw('disabled aria-describedby="na-' + value + '"')}>${name}<span class="sub" ${on ? '' : raw('id="na-' + value + '"')}>${sub}</span></label></li>`;
+  const option = (/** @type {string} */ value, /** @type {string} */ name, /** @type {string} */ sub, on = true, badge = '') => html`<li><label class="${on ? '' : 'off'}"><input type="radio" name="idp-kind" data-kind="${value}" value="${value}" ${st.kind === value ? raw('checked') : ''} ${on ? '' : raw('disabled aria-describedby="na-' + value + '"')}>${name}${badge ? html` <span class="pill ok">${badge}</span>` : ''}<span class="sub" ${on ? '' : raw('id="na-' + value + '"')}>${sub}</span></label></li>`;
+  const bundled = ctx.bundledOry || null;
   const origin = originOf(ctx.publicUrl);
   const redirectUri = `${origin}/enroll/callback`;
   const enrollClient = st.enrollClient.trim() || 'attest-enroll';
@@ -220,37 +231,47 @@ export function form(st, ctx) {
     `)}
   </ol>`;
 
-  const oryServiceSteps = html`<ol class="wiz-list">
-    ${wizStep(st, 'ory-svc-1', 1, 'Point attest to the Hydra Admin API', html`
-      <p class="wiz-note">attest calls the Hydra Admin API once to ensure the public PKCE client (${copyChip(enrollClient, 'client')}) exists with your redirect URI and CORS origin. Existing entries are preserved.</p>
-      <div class="fields-2">${field('Hydra Admin API URL', 'hydraAdminUrl', st.hydraAdminUrl, { type: 'url', placeholder: 'http://ory-hydra-admin:4445', autocomplete: 'off', spellcheck: 'false', required: '' })}
-      ${field('Sign-in client ID', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}</div>
-      ${field('Kratos public URL (optional — built-in /auth UI)', 'kratosPublicUrl', st.kratosPublicUrl, { type: 'url', placeholder: 'https://kratos.example.com', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'When set alongside Hydra Admin API, enables attest’s /auth/login & /auth/consent screens' })}
-      ${field('One-time bearer token (optional)', 'oryAdminToken', st.oryAdminToken, { type: 'password', autocomplete: 'off', 'data-hint': 'Only needed if your Hydra Admin API requires Bearer auth; discarded immediately after connecting' })}
-    `)}
-    ${wizStep(st, 'ory-svc-2', 2, 'Assign admin group in Kratos', html`
-      <p class="wiz-note">After connecting, add ${copyChip(st.adminRole)} to your own identity’s <code>metadata_public.groups</code> in Ory Kratos (or emit it in Hydra’s <code>groups</code> claim).</p>
-    `)}
-  </ol>`;
+  const oryBundledPanel = bundled
+    ? html`<div class="wiz">
+      <div class="wiz-head"><h3>Bundled Ory detected</h3><span class="pill ok">Ready</span></div>
+      <p class="wiz-note mt-8">attest manages OIDC client provisioning, sign-in, consent, and your first administrator account automatically — zero manual setup required.</p>
+      <dl class="kv">
+        <dt>Hydra issuer</dt><dd><code>${bundled.hydraPublicUrl}</code></dd>
+        <dt>Hydra Admin</dt><dd><code>${bundled.hydraAdminUrl}</code></dd>
+        ${bundled.kratosPublicUrl ? html`<dt>Kratos /auth UI</dt><dd><code>${bundled.kratosPublicUrl}</code></dd>` : ''}
+        ${bundled.kratosAdminUrl ? html`<dt>Kratos Admin</dt><dd><code>${bundled.kratosAdminUrl}</code></dd>` : ''}
+      </dl>
+    </div>`
+    : html`<div class="wiz">
+      <div class="wiz-head"><h3>Bundled Ory is not enabled on this server</h3><span class="pill">Sidecars off</span></div>
+      <p class="wiz-note mt-8">Deploy attest with <code>ory.bundled.enabled=true</code> to run Ory automatically inside this pod, or point to an existing Ory Hydra + Kratos instance now.</p>
+      <div class="acts"><button class="btn primary" type="button" data-ory-switch-existing>Use existing Ory instance</button></div>
+    </div>`;
+
+  const oryExistingPanel = html`
+    ${st.auth === 'service'
+      ? html`<p class="wiz-note">attest provisions the public PKCE client (<code>${enrollClient}</code>) and enables the built-in <code>/auth</code> sign-in UI automatically over the Admin APIs.</p>
+        <div class="fields-2">${field('Hydra public URL (issuer)', 'url', st.url, { type: 'url', placeholder: 'https://hydra.example.com', autocomplete: 'off', spellcheck: 'false', required: '' })}
+        ${field('Hydra Admin API URL', 'hydraAdminUrl', st.hydraAdminUrl, { type: 'url', placeholder: 'http://ory-hydra-admin:4445', autocomplete: 'off', spellcheck: 'false', required: '' })}</div>
+        <div class="fields-2">${field('Kratos Admin API URL', 'kratosAdminUrl', st.kratosAdminUrl, { type: 'url', placeholder: 'http://ory-kratos-admin:80', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Enables admin-group sync & first-admin setup' })}
+        ${field('Kratos public URL', 'kratosPublicUrl', st.kratosPublicUrl, { type: 'url', placeholder: `${origin}/kratos`, autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Enables built-in /auth UI; use same-origin /kratos for host-only cookies' })}</div>`
+      : html`<div class="fields-2">${field('Hydra public URL (issuer)', 'url', st.url, { type: 'url', placeholder: 'https://hydra.example.com', autocomplete: 'off', spellcheck: 'false', required: '' })}
+        ${field('Kratos Admin API URL (optional)', 'kratosAdminUrl', st.kratosAdminUrl, { type: 'url', placeholder: 'http://ory-kratos-admin:80', autocomplete: 'off', spellcheck: 'false' })}</div>`}
+    <div class="wiz-issuer" aria-live="polite"><span class="kicker">OIDC discovery</span><code data-live="issuer">${issuer ? `${issuer}/.well-known/openid-configuration` : 'Enter Hydra public URL above'}</code></div>
+    ${st.auth === 'oidc' ? html`<div class="wiz"><div class="wiz-head"><h3>Manual Ory Hydra PKCE client</h3><span class="pill live">OIDC only</span></div><p class="wiz-note mt-8">Manual mode verifies Hydra’s OIDC discovery endpoint only. Complete these steps before signing in.</p>${oryGuidedSteps}</div>` : ''}
+    <details class="more"><summary>Advanced options</summary>
+      <div class="fields-2">${field('Sign-in client ID', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}
+      ${field('Roles claim path', 'rolesClaim', st.rolesClaim, { placeholder: 'groups', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Defaults to groups; falls back to Kratos metadata_public.groups' })}</div>
+      ${st.auth === 'service' ? field('One-time Hydra Admin bearer token (optional)', 'oryAdminToken', st.oryAdminToken, { type: 'password', autocomplete: 'off', 'data-hint': 'Only needed if Hydra Admin requires Bearer auth; discarded immediately' }) : ''}
+      <label class="wiz-check mt-8"><input type="checkbox" data-ory-manual ${st.auth === 'oidc' ? raw('checked') : ''}><span>Manual Hydra client setup (skip Hydra Admin API)</span></label>
+    </details>`;
 
   const ory = html`
-    <div class="fields-2">${field('Hydra public URL (issuer)', 'url', st.url, { type: 'url', placeholder: 'https://hydra.example.com', autocomplete: 'off', spellcheck: 'false', required: '' })}
-    ${field('Kratos Admin API URL (optional)', 'kratosAdminUrl', st.kratosAdminUrl, { type: 'url', placeholder: 'http://ory-kratos-admin:80', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Enables directory verification and metadata_public.groups RBAC sync' })}</div>
-    <div class="wiz-issuer" aria-live="polite"><span class="kicker">OIDC discovery</span><code data-live="issuer">${issuer ? `${issuer}/.well-known/openid-configuration` : 'Enter Hydra public URL above'}</code></div>
-    <ul class="choice tight" aria-label="Ory connection mode">
-      <li><label><input type="radio" name="idp-auth" data-auth="oidc" ${st.auth === 'oidc' ? raw('checked') : ''}>Guided OIDC client · PKCE <span class="pill ok">Recommended</span><span class="sub">Walk through creating the public Hydra client — zero admin tokens shared</span></label></li>
-      <li><label><input type="radio" name="idp-auth" data-auth="service" ${st.auth === 'service' ? raw('checked') : ''}>Automated Hydra Admin API<span class="sub">Create or update the public client automatically via Hydra Admin</span></label></li>
+    <ul class="choice tight" aria-label="Ory deployment mode">
+      <li><label><input type="radio" name="ory-mode" data-ory-mode="bundled" ${st.oryMode === 'bundled' ? raw('checked') : ''}>Bundled Ory <span class="pill ok">Recommended</span><span class="sub">Zero-config Hydra + Kratos managed by attest</span></label></li>
+      <li><label><input type="radio" name="ory-mode" data-ory-mode="existing" ${st.oryMode === 'existing' ? raw('checked') : ''}>Existing Ory instance<span class="sub">Connect your own Hydra + Kratos — OIDC is provisioned automatically</span></label></li>
     </ul>
-    <details class="more"><summary>More options</summary>
-      ${field('Roles claim path', 'rolesClaim', st.rolesClaim, { placeholder: 'groups', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Defaults to groups; falls back to Kratos metadata_public.groups when configured' })}
-    </details>
-    <div class="wiz">
-      <div class="wiz-head">
-        <h3>${st.auth === 'oidc' ? 'Ory Hydra PKCE client walkthrough' : 'Ory Hydra Admin API walkthrough'}</h3>
-        <span class="pill live">OIDC only</span>
-      </div>
-      ${st.auth === 'oidc' ? html`<p class="wiz-note mt-8">Guided mode verifies Hydra’s OIDC discovery endpoint (and Kratos Admin if set). Complete the steps below before signing in.</p>${oryGuidedSteps}` : oryServiceSteps}
-    </div>`;
+    ${st.oryMode === 'bundled' ? oryBundledPanel : oryExistingPanel}`;
 
   const manual = html`
     <div class="wiz">
@@ -275,8 +296,8 @@ export function form(st, ctx) {
   return html`<fieldset class="bare" ${st.busy ? raw('disabled') : ''}>
     <legend class="sr">Identity provider</legend>
     <ul class="choice">
+      ${option('ory', 'Ory', st.kind === 'ory' && st.url ? host(st.url) : 'Bundled or existing Hydra + Kratos', true, 'Recommended')}
       ${option('keycloak', 'Keycloak', st.kind === 'keycloak' && st.url ? host(st.url) : 'Step-by-step OIDC wizard')}
-      ${option('ory', 'Ory', st.kind === 'ory' && st.url ? host(st.url) : 'Hydra OIDC + Kratos groups')}
       ${option('oidc', 'Another OIDC provider', 'Manual issuer & PKCE client')}
       ${option('auth0', 'Auth0', 'Not yet available', false)}
     </ul>
@@ -320,6 +341,12 @@ export function click(st, e) {
     navigator.clipboard.writeText(val).then(() => flash('Copied', 'copied'), fallbackSelect);
     return false;
   }
+  if (t.closest('[data-ory-switch-existing]')) {
+    st.oryMode = 'existing';
+    st.auth = 'service';
+    st.error = '';
+    return true;
+  }
   const chk = /** @type {HTMLInputElement|null} */ (t.closest('[data-wiz-step]'));
   if (chk && chk.dataset.wizStep) {
     st.checkedSteps[chk.dataset.wizStep] = chk.checked;
@@ -332,14 +359,36 @@ export function click(st, e) {
 /**
  * Reads one input into the form state and refreshes live preview tokens without
  * stealing focus. Returns true when the form must redraw (mode switch).
- * @param {FormState} st @param {Event} e
+ * @param {FormState} st @param {Event} e @param {BundledOry|null} [bundledOry]
  */
-export function input(st, e) {
+export function input(st, e, bundledOry = null) {
   const t = /** @type {HTMLInputElement} */ (e.target);
   if (t.dataset.kind) {
     st.kind = /** @type {any} */ (t.dataset.kind);
+    if (st.kind === 'ory') st.auth = st.oryMode === 'bundled' ? 'service' : st.auth;
+    if (st.kind === 'keycloak' && st.auth !== 'oidc' && !st.clientId) st.auth = 'oidc';
     if (st.kind !== 'keycloak') st.clientSecret = '';
     if (st.kind !== 'ory') st.oryAdminToken = '';
+    st.error = '';
+    return true;
+  }
+  if (t.dataset.oryMode) {
+    st.oryMode = /** @type {any} */ (t.dataset.oryMode);
+    st.auth = 'service';
+    st.oryAdminToken = '';
+    if (st.oryMode === 'bundled' && bundledOry) {
+      const norm = (/** @type {string|undefined} */ s) => (s || '').trim().replace(/\/+$/, '');
+      st.url = norm(bundledOry.hydraPublicUrl);
+      st.hydraAdminUrl = norm(bundledOry.hydraAdminUrl);
+      st.kratosPublicUrl = norm(bundledOry.kratosPublicUrl);
+      st.kratosAdminUrl = norm(bundledOry.kratosAdminUrl);
+    }
+    st.error = '';
+    return true;
+  }
+  if ('oryManual' in t.dataset) {
+    st.auth = t.checked ? 'oidc' : 'service';
+    if (st.auth !== 'service') st.oryAdminToken = '';
     st.error = '';
     return true;
   }
@@ -392,17 +441,28 @@ export function input(st, e) {
   return false;
 }
 
-/** What is missing before connecting, in words. @param {FormState} st */
-export function missing(st) {
+/** The issuer this form would connect, where it can tell. @param {FormState} st */
+export function issuerOf(st) {
+  if (st.kind === 'oidc') return st.issuer.trim().replace(/\/+$/, '');
+  if (st.kind === 'ory') return st.url.trim().replace(/\/+$/, '');
+  if (!st.url.trim() || !st.realm.trim()) return '';
+  return `${st.url.trim().replace(/\/+$/, '')}/realms/${encodeURIComponent(st.realm.trim())}`;
+}
+
+/** What is missing before connecting, in words. @param {FormState} st @param {BundledOry|null} [bundledOry] */
+export function missing(st, bundledOry = null) {
   if (st.kind === 'oidc') {
     if (!/^https?:\/\/[^/]/.test(st.issuer.trim())) return 'Enter the issuer address, starting with https://.';
     return '';
   }
   if (st.kind === 'ory') {
+    if (st.oryMode === 'bundled' && !bundledOry) {
+      return 'Bundled Ory is not enabled on this deployment. Switch to “Existing Ory instance” to enter your Hydra and Kratos URLs.';
+    }
     if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Ory Hydra’s public URL, starting with https://.';
     if (st.kratosAdminUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosAdminUrl.trim())) return 'Kratos Admin API URL must start with http:// or https://.';
     if (st.auth === 'service' && st.kratosPublicUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosPublicUrl.trim())) return 'Kratos public URL must start with http:// or https://.';
-    if (st.auth === 'service' && !/^https?:\/\/[^/]/.test(st.hydraAdminUrl.trim())) return 'Enter the Hydra Admin API URL, or switch to Guided OIDC client.';
+    if (st.auth === 'service' && !/^https?:\/\/[^/]/.test(st.hydraAdminUrl.trim())) return 'Enter the Hydra Admin API URL, or enable manual setup under Advanced options.';
     return '';
   }
   if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Keycloak’s address, starting with https://.';

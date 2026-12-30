@@ -58,11 +58,20 @@ data:
         host: 127.0.0.1
         port: {{ .Values.ory.bundled.kratos.adminPort }}
         base_url: {{ printf "http://127.0.0.1:%v" .Values.ory.bundled.kratos.adminPort | quote }}
-    {{- if .Values.ory.bundled.cookieDomain }}
+    # Host-only cookies by default; set cookieDomain only when sharing sessions across subdomains.
+    cookies:
+      {{- if .Values.ory.bundled.cookieDomain }}
+      domain: {{ .Values.ory.bundled.cookieDomain | quote }}
+      {{- end }}
+      path: /
+      same_site: Lax
     session:
       cookie:
+        {{- if .Values.ory.bundled.cookieDomain }}
         domain: {{ .Values.ory.bundled.cookieDomain | quote }}
-    {{- end }}
+        {{- end }}
+        path: /
+        same_site: Lax
     selfservice:
       default_browser_return_url: {{ printf "%s/" $attestURL | quote }}
       allowed_return_urls:

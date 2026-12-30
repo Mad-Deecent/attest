@@ -129,9 +129,21 @@ spec:
             {{- with .Values.attest.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- with .Values.extraEnv }}
+          {{- if or .Values.ory.bundled.enabled .Values.extraEnv }}
           env:
+            {{- if .Values.ory.bundled.enabled }}
+            - name: ATTEST_ORY_HYDRA_PUBLIC_URL
+              value: {{ trimSuffix "/" (required "ory.bundled.hydraPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.hydraPublicUrl) | quote }}
+            - name: ATTEST_ORY_HYDRA_ADMIN_URL
+              value: {{ printf "http://127.0.0.1:%v" .Values.ory.bundled.hydra.adminPort | quote }}
+            - name: ATTEST_ORY_KRATOS_PUBLIC_URL
+              value: {{ trimSuffix "/" (required "ory.bundled.kratosPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.kratosPublicUrl) | quote }}
+            - name: ATTEST_ORY_KRATOS_ADMIN_URL
+              value: {{ printf "http://127.0.0.1:%v" .Values.ory.bundled.kratos.adminPort | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http

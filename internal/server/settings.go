@@ -267,10 +267,11 @@ type providerView struct {
 }
 
 type settingsView struct {
-	SetupComplete bool            `json:"setupComplete"`
-	PublicURL     string          `json:"publicUrl"`
-	Provider      *providerView   `json:"provider"`
-	Policy        decision.Policy `json:"policy"`
+	SetupComplete bool              `json:"setupComplete"`
+	PublicURL     string            `json:"publicUrl"`
+	Provider      *providerView     `json:"provider"`
+	BundledOry    *BundledOryConfig `json:"bundledOry,omitempty"`
+	Policy        decision.Policy   `json:"policy"`
 }
 
 func (l *live) providerView() *providerView {
@@ -288,6 +289,8 @@ func (s *Server) settingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/settings", s.asAdmin(s.getSettings))
 	mux.HandleFunc("POST /v1/settings/provider", s.asAdmin(s.connectProvider))
 	mux.HandleFunc("POST /v1/settings/provider/sync", s.asConsoleAdmin(s.syncProviderGroups))
+	mux.HandleFunc("GET /v1/settings/ory/admin-status", s.asAdmin(s.oryAdminStatus))
+	mux.HandleFunc("POST /v1/settings/ory/bootstrap-admin", s.asAdmin(s.oryBootstrapAdmin))
 	mux.HandleFunc("GET /v1/settings/public-url", s.asAdmin(s.getPublicURL))
 	mux.HandleFunc("PUT /v1/settings/public-url", s.asAdmin(s.putPublicURL))
 	mux.HandleFunc("GET /v1/settings/policy", s.asAdmin(s.getPolicy))
@@ -300,7 +303,114 @@ func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request, _ Principal
 		SetupComplete: l.settings.SetupComplete,
 		PublicURL:     l.settings.PublicURL,
 		Provider:      l.providerView(),
+		BundledOry:    s.bundledOry,
 		Policy:        l.policy(),
+	})
+}
+
+func (l *live) oryAdminRole() string {
+	if l.oidc != nil {
+		if r := strings.TrimSpace(l.oidc.cfg.Roles[KindAdmin]); r != "" {
+			return r
+		}
+	}
+	return "attest-admin"
+}
+
+// oryAdminStatus reports whether Kratos Admin is configured and how many
+// identities already carry the administrator role in metadata_public.groups.
+// Returns counts only — never personal data.
+func (s *Server) oryAdminStatus(w http.ResponseWriter, r *http.Request, _ Principal) {
+	l := s.cur()
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+		reply(w, http.StatusOK, map[string]any{"supported": false})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	list, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).ListIdentities(ctx, 20)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	adminRole := l.oryAdminRole()
+	adminCount := 0
+	for _, ident := range list {
+		if slices.Contains(ident.Groups, adminRole) {
+			adminCount++
+		}
+	}
+	reply(w, http.StatusOK, map[string]any{
+		"supported":       true,
+		"adminRole":       adminRole,
+		"adminCount":      adminCount,
+		"totalIdentities": len(list),
+	})
+}
+
+// oryBootstrapAdmin creates the very first administrator identity in Ory Kratos
+// when no identity currently carries the admin role in metadata_public.groups.
+// Fails closed with 409 Conflict once any administrator exists.
+func (s *Server) oryBootstrapAdmin(w http.ResponseWriter, r *http.Request, _ Principal) {
+	var body struct {
+		Email     string `json:"email"`
+		Password  string `json:"password"`
+		FirstName string `json:"firstName,omitempty"`
+		LastName  string `json:"lastName,omitempty"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if len(body.Password) < 12 || len(body.Password) > 128 {
+		fail(w, http.StatusBadRequest, "password must be between 12 and 128 characters")
+		return
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	l := s.cur()
+	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	ka := provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}
+	existing, err := ka.ListIdentities(ctx, 20)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	adminRole := l.oryAdminRole()
+	for _, ident := range existing {
+		if slices.Contains(ident.Groups, adminRole) {
+			fail(w, http.StatusConflict, "an Ory administrator already exists")
+			return
+		}
+	}
+	created, err := ka.CreateIdentity(ctx, provider.KratosCreateIdentity{
+		Email:     body.Email,
+		Password:  body.Password,
+		FirstName: body.FirstName,
+		LastName:  body.LastName,
+		Groups:    []string{adminRole},
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, provider.ErrInput):
+			fail(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, provider.ErrConflict):
+			fail(w, http.StatusConflict, "an identity with that email already exists")
+		default:
+			fail(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
+	log.Printf("bootstrapped first Ory administrator identity (%s) with role %s", created.ID, adminRole)
+	w.Header().Set("Cache-Control", "no-store")
+	reply(w, http.StatusCreated, map[string]any{
+		"id":     created.ID,
+		"email":  created.Email,
+		"groups": created.Groups,
 	})
 }
 

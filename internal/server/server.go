@@ -65,12 +65,65 @@ func ParseConfig(raw []byte, cfg *Config) error {
 	return nil
 }
 
+// BundledOryConfig advertises pre-wired Ory sidecar URLs (from environment or
+// config file) so the setup wizard can connect bundled Ory with zero manual
+// endpoint entry.
+type BundledOryConfig struct {
+	HydraPublicURL  string `json:"hydraPublicUrl"`
+	HydraAdminURL   string `json:"hydraAdminUrl"`
+	KratosPublicURL string `json:"kratosPublicUrl,omitempty"`
+	KratosAdminURL  string `json:"kratosAdminUrl,omitempty"`
+}
+
+func validateBundledOry(raw *BundledOryConfig) (*BundledOryConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(raw.HydraPublicURL) == "" || strings.TrimSpace(raw.HydraAdminURL) == "" {
+		return nil, errors.New("bundledOry requires both hydraPublicUrl and hydraAdminUrl")
+	}
+	norm := func(name, val string) (string, error) {
+		if strings.TrimSpace(val) == "" {
+			return "", nil
+		}
+		u, err := parsePublicURL(val)
+		if err != nil {
+			return "", fmt.Errorf("bundledOry.%s must be an absolute http(s) URL", name)
+		}
+		return u.String(), nil
+	}
+	hp, err := norm("hydraPublicUrl", raw.HydraPublicURL)
+	if err != nil {
+		return nil, err
+	}
+	ha, err := norm("hydraAdminUrl", raw.HydraAdminURL)
+	if err != nil {
+		return nil, err
+	}
+	kp, err := norm("kratosPublicUrl", raw.KratosPublicURL)
+	if err != nil {
+		return nil, err
+	}
+	ka, err := norm("kratosAdminUrl", raw.KratosAdminURL)
+	if err != nil {
+		return nil, err
+	}
+	return &BundledOryConfig{
+		HydraPublicURL:  hp,
+		HydraAdminURL:   ha,
+		KratosPublicURL: kp,
+		KratosAdminURL:  ka,
+	}, nil
+}
+
 type Config struct {
 	Listen string `json:"listen"`
 	// Tokens maps a static bearer token to its principal. For development;
 	// production credentials come from the identity provider.
 	Tokens map[string]Principal `json:"tokens,omitempty"`
 	OIDC   *OIDCConfig          `json:"oidc,omitempty"`
+	// BundledOry describes co-located Ory sidecar URLs when attest manages them.
+	BundledOry *BundledOryConfig `json:"bundledOry,omitempty"`
 	// PublicURL is where people reach attest, e.g. http://localhost:8420.
 	// Enrollment redirects back to it.
 	PublicURL string       `json:"publicUrl,omitempty"`
@@ -97,6 +150,7 @@ type Server struct {
 	enroll      *enrollment
 	setup       *setup
 	console     *consoleSessions
+	bundledOry  *BundledOryConfig
 	data        string
 	live        atomic.Pointer[live]
 	settingsMu  sync.Mutex
@@ -137,6 +191,10 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 			return nil, err
 		}
 	}
+	bundledOry, err := validateBundledOry(cfg.BundledOry)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		tokens:      cfg.Tokens,
 		registry:    registry,
@@ -149,6 +207,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		enroll:      newEnrollment(cfg.Enroll),
 		setup:       &setup{},
 		console:     newConsoleSessions(),
+		bundledOry:  bundledOry,
 		data:        cfg.Data,
 		now:         now,
 	}

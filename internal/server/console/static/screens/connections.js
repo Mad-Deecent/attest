@@ -160,10 +160,11 @@ function providerDetail() {
 }
 
 function providerEdit() {
+  const bundled = st.settings?.bundledOry || null;
   return html`<form data-form="provider" novalidate>
-    ${pf.form(st.form, { publicUrl: st.settings.publicUrl })}
+    ${pf.form(st.form, { publicUrl: st.settings.publicUrl, bundledOry: bundled })}
     <div id="provider-effects" aria-live="polite">${providerEffects()}</div>
-    <div class="acts"><button class="btn quiet" type="button" data-cancel>Cancel</button><span class="end"></span><button class="btn primary" type="submit" ${st.form.busy ? raw('aria-busy="true"') : ''}>${pf.submitLabel(st.form)}</button></div>
+    <div class="acts"><button class="btn quiet" type="button" data-cancel>Cancel</button><span class="end"></span><button class="btn primary" type="submit" ${st.form.busy ? raw('aria-busy="true"') : ''} ${(st.form.kind === 'ory' && st.form.oryMode === 'bundled' && !bundled) ? raw('disabled') : ''}>${pf.submitLabel(st.form, bundled)}</button></div>
   </form>`;
 }
 
@@ -260,7 +261,7 @@ function wire(main) {
     if (edit) {
       st.editing = /** @type {any} */ (edit.getAttribute('data-edit'));
       if (st.editing === 'address') { st.addr = st.settings.publicUrl || location.origin; st.addrError = ''; }
-      else { st.form = pf.blank(st.settings.provider); }
+      else { st.form = pf.blank(st.settings.provider, st.settings?.bundledOry || null); }
       draw();
       /** @type {HTMLElement|null} */ (main.querySelector('.detail input:not([type=radio]), .detail input'))?.focus();
       return;
@@ -268,7 +269,7 @@ function wire(main) {
     if (t.closest('[data-edit-provider]')) {
       e.preventDefault();
       st.editing = 'provider';
-      st.form = pf.blank(st.settings.provider);
+      st.form = pf.blank(st.settings.provider, st.settings?.bundledOry || null);
       navigate(href('connections', 'provider'));
       st.editing = 'provider';
       draw();
@@ -288,12 +289,15 @@ function wire(main) {
       return;
     }
     if (st.editing === 'provider') {
-      if (pf.input(st.form, e)) { draw(); return; }
+      if (pf.input(st.form, e, st.settings?.bundledOry || null)) { draw(); return; }
       const out = main.querySelector('#provider-effects');
       if (out) put(out, providerEffects());
     }
   };
-  main.onchange = (e) => { if (/** @type {HTMLInputElement} */ (e.target).type === 'radio') main.oninput?.(e); };
+  main.onchange = (e) => {
+    const t = /** @type {HTMLInputElement} */ (e.target);
+    if (t.type === 'radio' || 'oryManual' in t.dataset) main.oninput?.(e);
+  };
   main.onsubmit = async (e) => {
     e.preventDefault();
     const which = /** @type {HTMLFormElement} */ (e.target).dataset.form;
@@ -342,7 +346,7 @@ async function syncGroups() {
 
 async function applyProvider() {
   if (st.form.busy) return;
-  const missing = pf.missing(st.form);
+  const missing = pf.missing(st.form, st.settings?.bundledOry || null);
   if (missing) { st.form.error = missing; draw(); return; }
   st.form.busy = true;
   draw();

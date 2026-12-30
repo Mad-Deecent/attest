@@ -54,6 +54,17 @@ func main() {
 		cfg.Data = *data
 	}
 	cfg.ResetSetup = *reset
+	if hp, ha, kp, ka := os.Getenv("ATTEST_ORY_HYDRA_PUBLIC_URL"),
+		os.Getenv("ATTEST_ORY_HYDRA_ADMIN_URL"),
+		os.Getenv("ATTEST_ORY_KRATOS_PUBLIC_URL"),
+		os.Getenv("ATTEST_ORY_KRATOS_ADMIN_URL"); hp != "" || ha != "" || kp != "" || ka != "" {
+		cfg.BundledOry = &server.BundledOryConfig{
+			HydraPublicURL:  hp,
+			HydraAdminURL:   ha,
+			KratosPublicURL: kp,
+			KratosAdminURL:  ka,
+		}
+	}
 
 	srv, err := server.New(cfg, time.Now)
 	if err != nil {

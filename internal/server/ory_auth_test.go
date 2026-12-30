@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -650,5 +651,125 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	f.mu.Unlock()
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo || delSubj != "k-user-1" {
 		t.Fatalf("expected logout accept + Kratos session revocation, got %d loc=%q delSubj=%q", resp.StatusCode, resp.Header.Get("Location"), delSubj)
+	}
+}
+
+func TestBundledOryConfigAndBootstrapAdmin(t *testing.T) {
+	// Invalid bundledOry config is rejected at startup.
+	if _, err := New(Config{
+		Fusion:     perception.DefaultConfig(),
+		BundledOry: &BundledOryConfig{HydraPublicURL: "https://hydra.example.com"},
+	}, time.Now); err == nil {
+		t.Fatal("expected bundledOry missing hydraAdminUrl to fail")
+	}
+
+	var mu sync.Mutex
+	identities := []map[string]any{}
+	kratosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/identities":
+			mu.Lock()
+			out := make([]map[string]any, len(identities))
+			copy(out, identities)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/identities":
+			var in map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			mu.Lock()
+			rec := map[string]any{
+				"id":              fmt.Sprintf("id-%d", len(identities)+1),
+				"traits":          in["traits"],
+				"metadata_public": in["metadata_public"],
+			}
+			identities = append(identities, rec)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(rec)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer kratosSrv.Close()
+
+	srv, err := New(Config{
+		Tokens: map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+		OIDC: &OIDCConfig{
+			Issuer:         "https://hydra.example.com",
+			ClientID:       "attest-enroll",
+			KratosAdminURL: kratosSrv.URL,
+		},
+		PublicURL: "https://attest.example.com",
+		BundledOry: &BundledOryConfig{
+			HydraPublicURL:  "https://hydra.example.com/",
+			HydraAdminURL:   "http://127.0.0.1:4445/",
+			KratosPublicURL: "https://attest.example.com/kratos/",
+			KratosAdminURL:  "http://127.0.0.1:4434/",
+		},
+		Fusion: perception.DefaultConfig(),
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// GET /v1/settings surfaces normalized bundledOry URLs.
+	setRec := do(http.MethodGet, "/v1/settings", "")
+	if setRec.Code != http.StatusOK || !strings.Contains(setRec.Body.String(), `"hydraAdminUrl":"http://127.0.0.1:4445"`) {
+		t.Fatalf("unexpected settings response: %d %s", setRec.Code, setRec.Body.String())
+	}
+
+	// Initial admin-status reports 0 admins.
+	stRec := do(http.MethodGet, "/v1/settings/ory/admin-status", "")
+	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"adminCount":0`) || !strings.Contains(stRec.Body.String(), `"supported":true`) {
+		t.Fatalf("unexpected admin-status: %d %s", stRec.Code, stRec.Body.String())
+	}
+
+	// Short password rejected with 400.
+	badRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"a@b.com","password":"short"}`)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for short password, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// First admin creation succeeds (201, Cache-Control: no-store).
+	okRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"ops@example.com","password":"very-strong-password","firstName":"Ops"}`)
+	if okRec.Code != http.StatusCreated || okRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(okRec.Body.String(), `"groups":["attest-admin"]`) {
+		t.Fatalf("unexpected bootstrap-admin response: %d cc=%q %s", okRec.Code, okRec.Header().Get("Cache-Control"), okRec.Body.String())
+	}
+
+	// admin-status now reports 1 admin.
+	stRec2 := do(http.MethodGet, "/v1/settings/ory/admin-status", "")
+	if stRec2.Code != http.StatusOK || !strings.Contains(stRec2.Body.String(), `"adminCount":1`) {
+		t.Fatalf("expected adminCount=1, got %d %s", stRec2.Code, stRec2.Body.String())
+	}
+
+	// Second bootstrap attempt fails closed with 409 Conflict.
+	dupRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"other@example.com","password":"another-strong-password"}`)
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 once admin exists, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+
+	// Static provider-form.js preserves CD probe invariants and puts Ory first.
+	jsRec := httptest.NewRecorder()
+	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/console/static/screens/provider-form.js", nil))
+	js := jsRec.Body.String()
+	if jsRec.Code != http.StatusOK || !strings.Contains(js, "Keycloak PKCE client walkthrough") || strings.Contains(js, "grant_type") {
+		t.Fatalf("provider-form.js probe invariant violated (status=%d)", jsRec.Code)
+	}
+	if strings.Index(js, "option('ory'") > strings.Index(js, "option('keycloak'") {
+		t.Fatal("expected Ory to appear before Keycloak in provider-form.js")
 	}
 }

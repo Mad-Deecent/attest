@@ -614,3 +614,99 @@ func TestOryConnectKratosPublicURLAndAuthClients(t *testing.T) {
 		t.Fatalf("expected default port 443 normalized redirect accepted, got %v", err)
 	}
 }
+
+func TestKratosAdminCreateIdentity(t *testing.T) {
+	var gotBody map[string]any
+	var status = http.StatusCreated
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/admin/identities" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		st := status
+		mu.Unlock()
+		if st == http.StatusTemporaryRedirect {
+			http.Redirect(w, r, "https://evil.example.com", http.StatusTemporaryRedirect)
+			return
+		}
+		if st != http.StatusCreated && st != http.StatusOK {
+			w.WriteHeader(st)
+			_, _ = w.Write([]byte(`{"error":{"message":"duplicate"}}`))
+			return
+		}
+		var in map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		mu.Lock()
+		gotBody = in
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":              "id-new",
+			"traits":          in["traits"],
+			"metadata_public": in["metadata_public"],
+		})
+	}))
+	defer srv.Close()
+
+	ka := KratosAdmin{BaseURL: srv.URL, Client: Client}
+
+	// Input validation rejects bad emails and short passwords before hitting network.
+	if _, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{Email: "not-an-email", Password: "longenoughpassword"}); !errors.Is(err, ErrInput) {
+		t.Fatalf("expected ErrInput for invalid email, got %v", err)
+	}
+	if _, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{Email: "a@b.com", Password: "short"}); !errors.Is(err, ErrInput) {
+		t.Fatalf("expected ErrInput for short password, got %v", err)
+	}
+
+	// Happy path writes groups exclusively to metadata_public.groups.
+	created, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{
+		Email: "  admin@example.com  ", Password: "a-very-strong-password",
+		FirstName: "Ada", LastName: "Lovelace",
+		Groups: []string{"attest-admin", "attest-admin", "operator"},
+	})
+	if err != nil {
+		t.Fatalf("CreateIdentity: %v", err)
+	}
+	if created.ID != "id-new" || created.Email != "admin@example.com" || created.DisplayName != "Ada Lovelace" {
+		t.Fatalf("unexpected identity: %+v", created)
+	}
+	if strings.Join(created.Groups, ",") != "attest-admin,operator" {
+		t.Fatalf("unexpected groups: %v", created.Groups)
+	}
+	mu.Lock()
+	traits, _ := gotBody["traits"].(map[string]any)
+	meta, _ := gotBody["metadata_public"].(map[string]any)
+	mu.Unlock()
+	if _, spoofed := traits["groups"]; spoofed {
+		t.Fatalf("groups must never be written to traits: %+v", traits)
+	}
+	if meta["groups"] == nil {
+		t.Fatalf("expected metadata_public.groups, got %+v", meta)
+	}
+
+	// 409 maps to ErrConflict; 400 maps to ErrInput; 307 redirect is rejected.
+	mu.Lock()
+	status = http.StatusConflict
+	mu.Unlock()
+	if _, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{Email: "admin@example.com", Password: "a-very-strong-password"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on 409, got %v", err)
+	}
+	mu.Lock()
+	status = http.StatusBadRequest
+	mu.Unlock()
+	if _, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{Email: "admin@example.com", Password: "a-very-strong-password"}); !errors.Is(err, ErrInput) {
+		t.Fatalf("expected ErrInput on 400, got %v", err)
+	}
+	mu.Lock()
+	status = http.StatusTemporaryRedirect
+	mu.Unlock()
+	if _, err := ka.CreateIdentity(t.Context(), KratosCreateIdentity{Email: "admin@example.com", Password: "a-very-strong-password"}); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected redirect error on 307, got %v", err)
+	}
+}
