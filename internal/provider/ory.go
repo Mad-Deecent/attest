@@ -65,6 +65,17 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 			return Result{}, err
 		}
 	}
+	var kratosPubURL *url.URL
+	var kratosPubBase string
+	if strings.TrimSpace(req.KratosPublicURL) != "" {
+		if strings.TrimSpace(req.AdminURL) == "" {
+			return Result{}, inputf("adminUrl is required when kratosPublicUrl is set to enable the built-in /auth UI")
+		}
+		kratosPubURL, kratosPubBase, err = parseBaseURL(req.KratosPublicURL, "kratosPublicUrl")
+		if err != nil {
+			return Result{}, err
+		}
+	}
 
 	clientID := strings.TrimSpace(req.ClientID)
 	if clientID == "" {
@@ -87,6 +98,36 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 		Changes:    []Change{},
 	}
 
+	// Run read-only prerequisite checks before mutating Hydra clients.
+	var dirChanges []Change
+	if kratosBase != "" {
+		ka := KratosAdmin{BaseURL: kratosBase, Client: httpClient}
+		if err := ka.Verify(ctx); err != nil {
+			return res, err
+		}
+		res.KratosAdminURL = kratosBase
+		dirChanges = append(dirChanges, Change{
+			Object: "directory",
+			Name:   kratosURL.Host,
+			Action: "found",
+			Note:   "verified Ory Kratos Admin API (groups read from metadata_public.groups)",
+		})
+	}
+
+	if kratosPubBase != "" {
+		kp := KratosPublicClient{BaseURL: kratosPubBase, Client: httpClient}
+		if err := kp.Verify(ctx); err != nil {
+			return res, err
+		}
+		res.KratosPublicURL = kratosPubBase
+		dirChanges = append(dirChanges, Change{
+			Object: "auth-ui",
+			Name:   kratosPubURL.Host,
+			Action: "found",
+			Note:   "verified Ory Kratos Public API for native /auth login",
+		})
+	}
+
 	if adminBase != "" {
 		a := &oryAdmin{
 			client: noRedirects(httpClient),
@@ -97,22 +138,11 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return res, err
 		}
+		res.HydraAdminURL = adminBase
 		res.Changes = append(res.Changes, change)
 	}
 
-	if kratosBase != "" {
-		ka := KratosAdmin{BaseURL: kratosBase, Client: httpClient}
-		if err := ka.Verify(ctx); err != nil {
-			return res, err
-		}
-		res.KratosAdminURL = kratosBase
-		res.Changes = append(res.Changes, Change{
-			Object: "directory",
-			Name:   kratosURL.Host,
-			Action: "found",
-			Note:   "verified Ory Kratos Admin API (groups read from metadata_public.groups)",
-		})
-	}
+	res.Changes = append(res.Changes, dirChanges...)
 
 	if adminBase != "" && len(req.Roles) > 0 {
 		adminRole := req.Roles[0]

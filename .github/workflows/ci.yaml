@@ -51,6 +51,72 @@ jobs:
           assert dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8420
           print("service.port=80 / containerPort=8420 separation verified")
           PY
+      - name: Verify bundled Ory sidecar rendering (default off, sqlite, postgres)
+        run: |
+          helm template attest charts/attest > /tmp/default.yaml
+          for mode in sqlite postgres; do
+            helm template attest charts/attest \
+              --set ory.bundled.enabled=true \
+              --set ory.bundled.existingSecret=ory-bundled-secret \
+              --set ory.bundled.attestPublicUrl=https://attest.example.com \
+              --set ory.bundled.hydraPublicUrl=https://hydra.example.com \
+              --set ory.bundled.kratosPublicUrl=https://kratos.example.com \
+              --set ory.bundled.storage.mode="$mode" > "/tmp/bundled-${mode}.yaml"
+          done
+          python3 - <<'PY'
+          import yaml
+
+          def load(path):
+              return [d for d in yaml.safe_load_all(open(path)) if d]
+
+          default_docs = load("/tmp/default.yaml")
+          default_dep = next(d for d in default_docs if d["kind"] == "Deployment")
+          assert len(default_dep["spec"]["template"]["spec"]["containers"]) == 1
+          assert not default_dep["spec"]["template"]["spec"].get("initContainers")
+          default_svc = next(d for d in default_docs if d["kind"] == "Service")
+          assert [p["name"] for p in default_svc["spec"]["ports"]] == ["http"]
+
+          for mode in ("sqlite", "postgres"):
+              docs = load(f"/tmp/bundled-{mode}.yaml")
+              svc = next(d for d in docs if d["kind"] == "Service")
+              ports = {p["name"]: (p["port"], p["targetPort"]) for p in svc["spec"]["ports"]}
+              assert ports == {"http": (8420, "http"), "hydra-public": (4444, "hydra-public"), "kratos-public": (4433, "kratos-public")}, ports
+              assert all(v[0] not in (4445, 4434) for v in ports.values())
+
+              cm = next(d for d in docs if d["kind"] == "ConfigMap")
+              hydra_cfg = yaml.safe_load(cm["data"]["hydra.yaml"])
+              kratos_cfg = yaml.safe_load(cm["data"]["kratos.yaml"])
+              assert hydra_cfg["serve"]["admin"]["host"] == "127.0.0.1"
+              assert kratos_cfg["serve"]["admin"]["host"] == "127.0.0.1"
+              assert "tls" not in hydra_cfg["serve"]
+              assert hydra_cfg["urls"]["login"] == "https://attest.example.com/auth/login"
+              assert hydra_cfg["urls"]["consent"] == "https://attest.example.com/auth/consent"
+              assert kratos_cfg["selfservice"]["methods"]["profile"]["enabled"] is False
+              assert "secrets" not in hydra_cfg and "secrets" not in kratos_cfg
+
+              dep = next(d for d in docs if d["kind"] == "Deployment")
+              spec = dep["spec"]["template"]["spec"]
+              assert len(spec["initContainers"]) == 2
+              assert len(spec["containers"]) == 3
+              for c in spec["initContainers"] + spec["containers"]:
+                  sc = c["securityContext"]
+                  assert sc["allowPrivilegeEscalation"] is False
+                  assert sc["readOnlyRootFilesystem"] is True
+                  assert sc["capabilities"]["drop"] == ["ALL"]
+                  if c["name"].startswith("ory-"):
+                      dsn = next(e for e in c["env"] if e["name"] == "DSN")
+                      mounts = [m for m in c["volumeMounts"] if m["name"] == "data"]
+                      if mode == "postgres":
+                          ref = dsn["valueFrom"]["secretKeyRef"]
+                          assert ref["name"] == "ory-bundled-secret"
+                          assert ref["key"] == ("hydraDsn" if "hydra" in c["name"] else "kratosDsn")
+                          assert mounts == [], f"{c['name']} must not mount attest data volume in postgres mode"
+                      else:
+                          sub = "ory-hydra" if "hydra" in c["name"] else "ory-kratos"
+                          assert dsn["value"].startswith(f"sqlite:///var/lib/{sub}/")
+                          assert len(mounts) == 1 and mounts[0]["subPath"] == sub
+              print(f"ory.bundled ({mode}) checks passed")
+          PY
 
   docker-build-check:
     runs-on: ubuntu-latest

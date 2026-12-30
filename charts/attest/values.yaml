@@ -88,3 +88,54 @@ resources:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# Optional bundled Ory sidecars (Hydra + Kratos) for greenfield single-pod installs.
+# Admin APIs bind strictly to 127.0.0.1 inside the pod and are never exposed on the Service.
+# See docs/adr/0003-bundled-ory-and-native-auth-ui.md.
+ory:
+  bundled:
+    enabled: false
+    # Required when enabled. Expected keys:
+    #   hydraSecretsSystem, hydraSecretsCookie, kratosSecretsDefault,
+    #   kratosSecretsCipher, kratosSecretsCookie
+    # Plus (when storage.mode == "postgres"): hydraDsn, kratosDsn
+    existingSecret: ""
+    attestPublicUrl: ""
+    hydraPublicUrl: ""
+    kratosPublicUrl: ""
+    # Optional shared cookie domain (e.g. "example.com") for cross-subdomain Kratos sessions.
+    cookieDomain: ""
+    # Explicit pod CIDRs permitted to terminate TLS in front of Hydra (X-Forwarded-Proto).
+    # Leave empty unless you configure TLS termination and set exact ingress pod CIDRs.
+    trustedCidrs: []
+    storage:
+      # "sqlite" (default, shares persistence PVC) or "postgres" (reads hydraDsn/kratosDsn from existingSecret).
+      mode: sqlite
+    hydra:
+      image:
+        repository: docker.io/oryd/hydra
+        tag: "v26.2.0@sha256:ff67c7fb5f95074fa53374d41151713554960504b340cd3f95b09e65deaea2a9"
+        pullPolicy: IfNotPresent
+      publicPort: 4444
+      adminPort: 4445
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+    kratos:
+      image:
+        repository: docker.io/oryd/kratos
+        tag: "v26.2.0@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643"
+        pullPolicy: IfNotPresent
+      publicPort: 4433
+      adminPort: 4434
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi

@@ -1,0 +1,137 @@
+{{- if .Values.ory.bundled.enabled -}}
+{{- $_ := required "ory.bundled.existingSecret is required when ory.bundled.enabled=true" .Values.ory.bundled.existingSecret -}}
+{{- $attestURL := trimSuffix "/" (required "ory.bundled.attestPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.attestPublicUrl) -}}
+{{- $hydraURL := trimSuffix "/" (required "ory.bundled.hydraPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.hydraPublicUrl) -}}
+{{- $kratosURL := trimSuffix "/" (required "ory.bundled.kratosPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.kratosPublicUrl) -}}
+{{- if and (ne .Values.ory.bundled.storage.mode "sqlite") (ne .Values.ory.bundled.storage.mode "postgres") -}}
+{{- fail "ory.bundled.storage.mode must be either \"sqlite\" or \"postgres\"" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "attest.fullname" . }}-ory-config
+  labels:
+    {{- include "attest.labels" . | nindent 4 }}
+data:
+  hydra.yaml: |
+    version: v26.2.0
+    log:
+      level: info
+      format: json
+      leak_sensitive_values: false
+    serve:
+      public:
+        host: 0.0.0.0
+        port: {{ .Values.ory.bundled.hydra.publicPort }}
+      admin:
+        # Loopback only — never exposed on Service or Ingress.
+        host: 127.0.0.1
+        port: {{ .Values.ory.bundled.hydra.adminPort }}
+      {{- with .Values.ory.bundled.trustedCidrs }}
+      tls:
+        allow_termination_from:
+          {{- range . }}
+          - {{ . | quote }}
+          {{- end }}
+      {{- end }}
+    urls:
+      self:
+        issuer: {{ $hydraURL | quote }}
+        public: {{ $hydraURL | quote }}
+      login: {{ printf "%s/auth/login" $attestURL | quote }}
+      consent: {{ printf "%s/auth/consent" $attestURL | quote }}
+      logout: {{ printf "%s/auth/logout" $attestURL | quote }}
+      error: {{ printf "%s/auth/error" $attestURL | quote }}
+  kratos.yaml: |
+    version: v26.2.0
+    log:
+      level: info
+      format: json
+      leak_sensitive_values: false
+    serve:
+      public:
+        host: 0.0.0.0
+        port: {{ .Values.ory.bundled.kratos.publicPort }}
+        base_url: {{ $kratosURL | quote }}
+      admin:
+        # Loopback only — never exposed on Service or Ingress.
+        host: 127.0.0.1
+        port: {{ .Values.ory.bundled.kratos.adminPort }}
+        base_url: {{ printf "http://127.0.0.1:%v" .Values.ory.bundled.kratos.adminPort | quote }}
+    {{- if .Values.ory.bundled.cookieDomain }}
+    session:
+      cookie:
+        domain: {{ .Values.ory.bundled.cookieDomain | quote }}
+    {{- end }}
+    selfservice:
+      default_browser_return_url: {{ printf "%s/" $attestURL | quote }}
+      allowed_return_urls:
+        - {{ $attestURL | quote }}
+        - {{ $hydraURL | quote }}
+      methods:
+        password:
+          enabled: true
+        oidc:
+          enabled: false
+        # Disabled so users cannot edit traits; RBAC groups live in admin-managed metadata_public.groups.
+        profile:
+          enabled: false
+      flows:
+        error:
+          ui_url: {{ printf "%s/auth/error" $attestURL | quote }}
+        settings:
+          ui_url: {{ printf "%s/auth/error" $attestURL | quote }}
+          privileged_session_max_age: 15m
+        login:
+          ui_url: {{ printf "%s/auth/login" $attestURL | quote }}
+          lifespan: 10m
+        registration:
+          enabled: false
+          ui_url: {{ printf "%s/auth/error" $attestURL | quote }}
+          lifespan: 10m
+        logout:
+          after:
+            default_browser_return_url: {{ printf "%s/" $attestURL | quote }}
+    identity:
+      default_schema_id: default
+      schemas:
+        - id: default
+          url: "file:///etc/ory/identity.default.schema.json"
+    courier:
+      smtp: {}
+  identity.default.schema.json: |
+    {
+      "$id": "{{ $kratosURL }}/schemas/default",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "attest Identity",
+      "type": "object",
+      "properties": {
+        "traits": {
+          "type": "object",
+          "properties": {
+            "email": {
+              "type": "string",
+              "format": "email",
+              "title": "Email",
+              "ory.sh/kratos": {
+                "credentials": {
+                  "password": {
+                    "identifier": true
+                  }
+                }
+              }
+            },
+            "name": {
+              "type": "object",
+              "properties": {
+                "first": { "type": "string", "title": "First Name" },
+                "last": { "type": "string", "title": "Last Name" }
+              }
+            }
+          },
+          "required": ["email"],
+          "additionalProperties": false
+        }
+      }
+    }
+{{- end }}

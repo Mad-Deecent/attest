@@ -37,7 +37,7 @@ spec:
               service:
                 name: {{ include "attest.fullname" $ }}
                 port:
-                  name: http
+                  name: {{ .servicePort | default "http" }}
           {{- end }}
     {{- end }}
 {{- end }}

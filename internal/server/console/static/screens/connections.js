@@ -148,7 +148,9 @@ function providerDetail() {
       <dt>Issuer</dt><dd><code>${p.issuer}</code></dd>
       ${s && !s.reachable && s.problem ? html`<dt>Last error</dt><dd><code>${s.problem}</code></dd>` : ''}
       <dt>Roles read from</dt><dd><code>${p.rolesClaim}</code></dd>
+      ${p.hydraAdminUrl ? html`<dt>Hydra Admin</dt><dd><code>${p.hydraAdminUrl}</code></dd>` : ''}
       ${p.kratosAdminUrl ? html`<dt>Kratos Admin</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}
+      ${p.kratosPublicUrl ? html`<dt>Kratos Public</dt><dd><code>${p.kratosPublicUrl}</code>${p.authUiEnabled ? html` <span class="pill ok">Built-in /auth UI active</span>` : ''}</dd>` : ''}
       <dt>Audience</dt><dd>${p.audience ? html`<code>${p.audience}</code>` : 'Any'}</dd>
       <dt>Connected by</dt><dd>${p.kind === 'keycloak' ? 'OIDC (Keycloak wizard)' : p.kind === 'ory' ? 'OIDC (Ory Hydra)' : p.kind === 'config' ? 'A config file' : 'OIDC (manual client)'}</dd>
     </dl></details>

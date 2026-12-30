@@ -210,18 +210,19 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 		t.Fatalf("expected sanitized auth error, got %v", err)
 	}
 
-	// 6. Partial failure: Hydra client created/found, Kratos fails -> partial changes returned.
+	// 6. Prerequisite check runs before Hydra provisioning: unreachable Kratos leaves zero Hydra changes.
 	kratosSrv.Close()
 	resPartial, err := Ory{Client: Client}.Connect(t.Context(), req)
 	if err == nil {
 		t.Fatal("expected error when kratos is unreachable")
 	}
-	if len(resPartial.Changes) != 1 || resPartial.Changes[0].Object != "client" {
-		t.Fatalf("expected prior hydra change preserved on partial failure, got %+v", resPartial.Changes)
+	if len(resPartial.Changes) != 0 {
+		t.Fatalf("expected zero hydra changes when kratos prerequisite check fails, got %+v", resPartial.Changes)
 	}
 
 	// 7. PUT failure returns error hint without leaking token.
 	failPut = true
+	reqMine.KratosAdminURL = ""
 	clients["mine"]["redirect_uris"] = []any{"https://other.example.com/cb"}
 	if _, err := (Ory{Client: Client}).Connect(t.Context(), reqMine); err == nil || !strings.Contains(err.Error(), "db unavailable") || strings.Contains(err.Error(), "SEKRIT") {
 		t.Fatalf("expected db unavailable error without secret, got %v", err)
@@ -431,5 +432,185 @@ func TestKratosRejectsNullArrays(t *testing.T) {
 	mode = "page2-null"
 	if got, err := ka.ListIdentities(t.Context(), 5); err == nil || len(got) != 0 {
 		t.Fatalf("expected second-page null to error with no partial results, got %+v err=%v", got, err)
+	}
+}
+
+func TestOryConnectKratosPublicURLAndAuthClients(t *testing.T) {
+	var pub *httptest.Server
+	pub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": pub.URL})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer pub.Close()
+
+	var kpSrv *httptest.Server
+	var kpMu sync.Mutex
+	actionOverride := ""
+	flowIDOverride := ""
+	readyBody := `{"status":"ok"}`
+	readyCT := "application/json"
+	kpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kpMu.Lock()
+		rCT, rBody, aOvr, fOvr := readyCT, readyBody, actionOverride, flowIDOverride
+		kpMu.Unlock()
+		switch r.URL.Path {
+		case "/health/ready":
+			w.Header().Set("Content-Type", rCT)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(rBody))
+		case "/sessions/whoami":
+			if r.Header.Get("Cookie") == "ory_kratos_session=valid" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active": true,
+					"identity": map[string]any{
+						"id":              "k-1",
+						"traits":          map[string]any{"email": "a@example.com"},
+						"metadata_public": map[string]any{"groups": []string{"resident"}},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/self-service/login/flows":
+			target := kpSrv.URL + "/self-service/login?flow=f1"
+			if aOvr != "" {
+				target = aOvr
+			}
+			fid := "f1"
+			if fOvr != "" {
+				fid = fOvr
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": fid,
+				"ui": map[string]any{
+					"action": target,
+					"method": "POST",
+					"nodes":  []map[string]any{{"type": "input", "attributes": map[string]any{"name": "csrf_token", "type": "hidden", "value": "c1"}}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer kpSrv.Close()
+
+	// Reject kratosPublicUrl without adminUrl.
+	if _, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		Kind:            "ory",
+		URL:             pub.URL,
+		KratosPublicURL: kpSrv.URL,
+		PublicURL:       "https://attest.example.com",
+	}); !errors.Is(err, ErrInput) {
+		t.Fatalf("expected ErrInput when kratosPublicUrl set without adminUrl, got %v", err)
+	}
+
+	var hydraWrites int
+	hydraAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/clients/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hydraWrites++
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]string{"client_id": "attest-enroll"})
+	}))
+	defer hydraAdmin.Close()
+
+	res, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		Kind:            "ory",
+		URL:             pub.URL,
+		AdminURL:        hydraAdmin.URL,
+		KratosPublicURL: kpSrv.URL,
+		PublicURL:       "https://attest.example.com",
+	})
+	if err != nil {
+		t.Fatalf("connect with kratosPublicUrl failed: %v", err)
+	}
+	if res.KratosPublicURL != kpSrv.URL || res.HydraAdminURL != hydraAdmin.URL || len(res.Changes) != 2 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	// Negative control: unrelated HTML 200 on /health/ready fails Verify and produces zero Hydra writes.
+	hydraWrites = 0
+	kpMu.Lock()
+	readyCT, readyBody = "text/html", "<html>ok</html>"
+	kpMu.Unlock()
+	if _, err := (Ory{Client: Client}).Connect(t.Context(), Request{
+		Kind:            "ory",
+		URL:             pub.URL,
+		AdminURL:        hydraAdmin.URL,
+		KratosPublicURL: kpSrv.URL,
+		PublicURL:       "https://attest.example.com",
+	}); err == nil || hydraWrites != 0 {
+		t.Fatalf("expected HTML /health/ready rejected with 0 hydra mutations, got writes=%d err=%v", hydraWrites, err)
+	}
+	kpMu.Lock()
+	readyCT, readyBody = "application/json", `{"status":"ok"}`
+	kpMu.Unlock()
+
+	kp := KratosPublicClient{BaseURL: kpSrv.URL, Client: Client}
+	sess, active, err := kp.WhoAmI(t.Context(), "ory_kratos_session=valid")
+	if err != nil || !active || sess.Identity.ID != "k-1" || !slices.Equal(sess.Identity.Groups, []string{"resident"}) {
+		t.Fatalf("unexpected whoami: sess=%+v active=%v err=%v", sess, active, err)
+	}
+	if _, active, err := kp.WhoAmI(t.Context(), ""); err != nil || active {
+		t.Fatalf("expected 401 -> active=false, err=nil; got active=%v err=%v", active, err)
+	}
+	flow, err := kp.GetLoginFlow(t.Context(), "f1", "")
+	if err != nil || flow.Method != http.MethodPost || len(flow.Nodes) != 1 {
+		t.Fatalf("unexpected login flow: %+v err=%v", flow, err)
+	}
+	for _, bad := range []struct {
+		name   string
+		action string
+		flowID string
+	}{
+		{"foreign_origin", "https://evil.example.com/self-service/login?flow=f1", ""},
+		{"userinfo", strings.Replace(kpSrv.URL, "http://", "http://user:pass@", 1) + "/self-service/login?flow=f1", ""},
+		{"fragment", kpSrv.URL + "/self-service/login?flow=f1#frag", ""},
+		{"wrong_path", kpSrv.URL + "/admin/other", ""},
+		{"mismatched_flow_id", kpSrv.URL + "/self-service/login?flow=f2", "f2"},
+	} {
+		kpMu.Lock()
+		actionOverride, flowIDOverride = bad.action, bad.flowID
+		kpMu.Unlock()
+		if _, err := kp.GetLoginFlow(t.Context(), "f1", ""); err == nil {
+			t.Fatalf("%s: expected GetLoginFlow to reject", bad.name)
+		}
+	}
+
+	// HydraFlowClient rejects invalid schemes, foreign hosts, HTTPS->HTTP downgrades, and unexpected ports.
+	var redirMu sync.Mutex
+	var redirTarget string
+	badRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirMu.Lock()
+		rt := redirTarget
+		redirMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"redirect_to": rt})
+	}))
+	defer badRedir.Close()
+	hf := HydraFlowClient{BaseURL: badRedir.URL, PublicURL: "https://hydra.example.com", Client: Client}
+	for _, target := range []string{
+		"javascript:alert(1)",
+		"https://evil.example.com/oauth2/auth",
+		"http://hydra.example.com/oauth2/auth",
+		"https://hydra.example.com:8443/oauth2/auth",
+		"https://user@hydra.example.com/oauth2/auth",
+	} {
+		redirMu.Lock()
+		redirTarget = target
+		redirMu.Unlock()
+		if _, err := hf.AcceptLoginRequest(t.Context(), "c1", "u1", false, 0); err == nil {
+			t.Fatalf("expected invalid redirect_to %q rejected", target)
+		}
+	}
+	redirMu.Lock()
+	redirTarget = "https://hydra.example.com:443/oauth2/auth?done=1"
+	redirMu.Unlock()
+	if _, err := hf.AcceptLoginRequest(t.Context(), "c1", "u1", false, 0); err != nil {
+		t.Fatalf("expected default port 443 normalized redirect accepted, got %v", err)
 	}
 }

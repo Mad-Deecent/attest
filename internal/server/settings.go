@@ -66,12 +66,26 @@ func (s *Server) build(st Settings) (*live, error) {
 			return nil, errors.New("oidc.issuer is required")
 		}
 		cfg := st.OIDC.withDefaults()
+		if cfg.HydraAdminURL != "" {
+			u, err := parsePublicURL(cfg.HydraAdminURL)
+			if err != nil {
+				return nil, errors.New("oidc.hydraAdminUrl must be an absolute http(s) URL")
+			}
+			cfg.HydraAdminURL = u.String()
+		}
 		if cfg.KratosAdminURL != "" {
 			u, err := parsePublicURL(cfg.KratosAdminURL)
 			if err != nil {
 				return nil, errors.New("oidc.kratosAdminUrl must be an absolute http(s) URL")
 			}
 			cfg.KratosAdminURL = u.String()
+		}
+		if cfg.KratosPublicURL != "" {
+			u, err := parsePublicURL(cfg.KratosPublicURL)
+			if err != nil {
+				return nil, errors.New("oidc.kratosPublicUrl must be an absolute http(s) URL")
+			}
+			cfg.KratosPublicURL = u.String()
 		}
 		l.oidc = &oidcVerifier{cfg: cfg}
 	}
@@ -247,7 +261,8 @@ func mapValues[K comparable, V any](m map[K]V) []V {
 
 // providerView is the connection as the API shows it, defaults filled in.
 type providerView struct {
-	Kind string `json:"kind"`
+	Kind          string `json:"kind"`
+	AuthUIEnabled bool   `json:"authUiEnabled,omitempty"`
 	OIDCConfig
 }
 
@@ -262,7 +277,11 @@ func (l *live) providerView() *providerView {
 	if l.oidc == nil {
 		return nil
 	}
-	return &providerView{Kind: l.settings.Provider, OIDCConfig: l.oidc.cfg}
+	return &providerView{
+		Kind:          l.settings.Provider,
+		AuthUIEnabled: l.oidc.cfg.HydraAdminURL != "" && l.oidc.cfg.KratosPublicURL != "",
+		OIDCConfig:    l.oidc.cfg,
+	}
 }
 
 func (s *Server) settingsRoutes(mux *http.ServeMux) {
@@ -435,7 +454,8 @@ func (s *Server) connectProvider(w http.ResponseWriter, r *http.Request, p Princ
 		st.OIDC = &OIDCConfig{
 			Issuer: res.Issuer, ClientID: res.ClientID,
 			Audience: body.Audience, RolesClaim: rolesClaim, Roles: body.Roles,
-			KratosAdminURL: res.KratosAdminURL,
+			HydraAdminURL: res.HydraAdminURL, KratosAdminURL: res.KratosAdminURL,
+			KratosPublicURL: res.KratosPublicURL,
 		}
 		return nil
 	})

@@ -11,7 +11,7 @@ import { mark, problem } from '../lib/ui.js';
  * @typedef {{ object: string, name: string, action: string, note?: string }} Change
  * @typedef {{ kind: 'keycloak'|'ory'|'oidc', url: string, realm: string, auth: 'oidc'|'service',
  *   clientId: string, clientSecret: string, adminRealm: string, enrollClient: string,
- *   hydraAdminUrl: string, oryAdminToken: string, kratosAdminUrl: string, rolesClaim: string,
+ *   hydraAdminUrl: string, oryAdminToken: string, kratosAdminUrl: string, kratosPublicUrl: string, rolesClaim: string,
  *   issuer: string, oidcClient: string,
  *   checkedSteps: Record<string, boolean>, busy: boolean, error: string, changes: Change[], adminRole: string, done: boolean }} FormState
  */
@@ -21,7 +21,7 @@ export function blank(/** @type {any} */ current) {
   const st = /** @type {FormState} */ ({
     kind: 'keycloak', url: '', realm: '', auth: 'oidc', clientId: '', clientSecret: '',
     adminRealm: '', enrollClient: '',
-    hydraAdminUrl: '', oryAdminToken: '', kratosAdminUrl: '', rolesClaim: '',
+    hydraAdminUrl: '', oryAdminToken: '', kratosAdminUrl: '', kratosPublicUrl: '', rolesClaim: '',
     issuer: '', oidcClient: '',
     checkedSteps: {}, busy: false, error: '', changes: [], adminRole: 'attest-admin', done: false,
   });
@@ -35,7 +35,12 @@ export function blank(/** @type {any} */ current) {
       st.kind = 'ory';
       st.url = current.issuer || '';
       st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
+      if (current.hydraAdminUrl) {
+        st.auth = 'service';
+        st.hydraAdminUrl = current.hydraAdminUrl;
+      }
       st.kratosAdminUrl = current.kratosAdminUrl || '';
+      st.kratosPublicUrl = current.kratosPublicUrl || '';
       st.rolesClaim = current.rolesClaim && current.rolesClaim !== 'groups' ? current.rolesClaim : '';
     } else if (current.kind === 'oidc' || current.kind === 'config') {
       st.kind = 'oidc';
@@ -220,6 +225,7 @@ export function form(st, ctx) {
       <p class="wiz-note">attest calls the Hydra Admin API once to ensure the public PKCE client (${copyChip(enrollClient, 'client')}) exists with your redirect URI and CORS origin. Existing entries are preserved.</p>
       <div class="fields-2">${field('Hydra Admin API URL', 'hydraAdminUrl', st.hydraAdminUrl, { type: 'url', placeholder: 'http://ory-hydra-admin:4445', autocomplete: 'off', spellcheck: 'false', required: '' })}
       ${field('Sign-in client ID', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}</div>
+      ${field('Kratos public URL (optional — built-in /auth UI)', 'kratosPublicUrl', st.kratosPublicUrl, { type: 'url', placeholder: 'https://kratos.example.com', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'When set alongside Hydra Admin API, enables attest’s /auth/login & /auth/consent screens' })}
       ${field('One-time bearer token (optional)', 'oryAdminToken', st.oryAdminToken, { type: 'password', autocomplete: 'off', 'data-hint': 'Only needed if your Hydra Admin API requires Bearer auth; discarded immediately after connecting' })}
     `)}
     ${wizStep(st, 'ory-svc-2', 2, 'Assign admin group in Kratos', html`
@@ -395,6 +401,7 @@ export function missing(st) {
   if (st.kind === 'ory') {
     if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Ory Hydra’s public URL, starting with https://.';
     if (st.kratosAdminUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosAdminUrl.trim())) return 'Kratos Admin API URL must start with http:// or https://.';
+    if (st.auth === 'service' && st.kratosPublicUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosPublicUrl.trim())) return 'Kratos public URL must start with http:// or https://.';
     if (st.auth === 'service' && !/^https?:\/\/[^/]/.test(st.hydraAdminUrl.trim())) return 'Enter the Hydra Admin API URL, or switch to Guided OIDC client.';
     return '';
   }
@@ -422,6 +429,7 @@ export async function connect(st) {
         clientId: st.enrollClient.trim() || undefined,
         adminUrl: st.auth === 'service' ? st.hydraAdminUrl.trim().replace(/\/+$/, '') || undefined : undefined,
         kratosAdminUrl: st.kratosAdminUrl.trim().replace(/\/+$/, '') || undefined,
+        kratosPublicUrl: st.auth === 'service' ? st.kratosPublicUrl.trim().replace(/\/+$/, '') || undefined : undefined,
         rolesClaim: st.rolesClaim.trim() || undefined,
         credential: st.auth === 'service' && st.oryAdminToken ? { token: st.oryAdminToken } : {},
       }
@@ -504,6 +512,8 @@ export function changesView(changes, adminRole, title) {
           : `The sign-in client ${c.name} was already set up`];
     } else if (c.object === 'directory') {
       out = ['ok', `Verified Ory Kratos Admin API at ${c.name}${c.note ? ` (${c.note.replace(/^verified Ory Kratos Admin API\s*/, '')})` : ''}`];
+    } else if (c.object === 'auth-ui') {
+      out = ['ok', `Enabled built-in /auth sign-in UI backed by ${c.name}`];
     } else if (c.object === 'role grant') {
       out = c.action === 'created' ? ['ok', `Gave ${c.name} to your account`]
         : c.action === 'found' ? ['ok', `Your account already has ${c.name}`]

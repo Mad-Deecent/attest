@@ -1,0 +1,83 @@
+{{- define "mark" -}}
+<svg class="mark" viewBox="0 0 14 14" aria-hidden="true"><rect x="0" y="9" width="3" height="5" rx="0.5"/><rect x="5" y="5" width="3" height="9" rx="0.5"/><rect x="10" y="1" width="1.6" height="13" rx="0.4"/><rect class="now" x="12.4" y="1" width="1.6" height="13" rx="0.4"/></svg>
+{{- end -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>{{.Title}}</title>
+<link rel="icon" href="/console/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/auth/static/auth.css">
+</head>
+<body>
+<main class="shell">
+  <div class="card">
+    <header class="brand">{{template "mark"}}<b>attest</b><span>Identity</span></header>
+
+    {{- if eq .Screen "login"}}
+    <h1>Sign in</h1>
+    <p class="lede">Sign in with your account. Your credentials are posted directly to the identity service.</p>
+    {{- range .Messages}}
+    <p class="msg {{if eq .Type "error"}}err{{else}}info{{end}}" role="{{if eq .Type "error"}}alert{{else}}status{{end}}">{{.Text}}</p>
+    {{- end}}
+    <form method="{{.Method}}" action="{{.Action}}" class="form">
+      {{- range .Nodes}}
+      {{- if eq .InputTyp "hidden"}}
+      <input type="hidden" name="{{.Name}}" value="{{.Value}}"{{if .Disabled}} disabled{{end}}>
+      {{- else if eq .InputTyp "submit"}}
+      <button type="submit" name="{{.Name}}" value="{{.Value}}" class="btn primary"{{if .Disabled}} disabled{{end}}>{{if .Label}}{{.Label}}{{else}}Sign in{{end}}</button>
+      {{- else}}
+      <label class="field">
+        <span>{{if .Label}}{{.Label}}{{else}}{{.Name}}{{end}}</span>
+        <input type="{{if .InputTyp}}{{.InputTyp}}{{else}}text{{end}}" name="{{.Name}}" value="{{.Value}}"{{if .Required}} required{{end}}{{if .Disabled}} disabled{{end}} autocomplete="{{if eq .InputTyp "password"}}current-password{{else if eq .InputTyp "email"}}email{{else if or (eq .Name "totp_code") (eq .Name "lookup_secret")}}one-time-code{{else if eq .Name "identifier"}}username{{else}}off{{end}}">
+      </label>
+      {{- end}}
+      {{- end}}
+    </form>
+
+    {{- else if eq .Screen "consent"}}
+    <h1>Authorize access</h1>
+    <p class="lede"><strong>{{.ClientLabel}}</strong> requests access to your account{{if .Account}} (<code>{{.Account}}</code>){{end}}.</p>
+    <form method="post" action="/auth/consent" class="form">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="challenge" value="{{.Challenge}}">
+      <fieldset class="scopes">
+        <legend>Requested permissions</legend>
+        {{- range .Scopes}}
+        <label class="scope-row">
+          <input type="checkbox" name="grant_scope" value="{{.}}" checked>
+          <span><code>{{.}}</code></span>
+        </label>
+        {{- end}}
+      </fieldset>
+      <div class="actions">
+        <button type="submit" name="action" value="reject" class="btn quiet">Deny</button>
+        <button type="submit" name="action" value="accept" class="btn primary">Allow</button>
+      </div>
+    </form>
+
+    {{- else if eq .Screen "logout"}}
+    <h1>Sign out</h1>
+    <p class="lede">Confirm that you want to sign out of all active sessions for your account.</p>
+    <form method="post" action="/auth/logout" class="form">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="challenge" value="{{.Challenge}}">
+      <div class="actions">
+        <button type="submit" name="action" value="reject" class="btn quiet">Cancel</button>
+        <button type="submit" name="action" value="accept" class="btn primary">Sign out</button>
+      </div>
+    </form>
+
+    {{- else}}
+    <h1>Authentication error</h1>
+    <p class="msg err" role="alert">{{.Error}}</p>
+    <div class="actions single">
+      <a class="btn" href="/">Back to attest</a>
+    </div>
+    {{- end}}
+  </div>
+</main>
+</body>
+</html>
