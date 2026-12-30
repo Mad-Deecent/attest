@@ -400,6 +400,45 @@ def test_pending_delete_blocks_merge_eviction_transfers_and_staged_crash_cleans(
     assert blobs.get(staged_key) is None
 
 
+def test_abandoned_tmp_recovery_and_delete_intent_before_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # 1. Abandoned .crop-*.tmp and .faceprints-*.tmp left by SIGKILL before rename are swept under lock.
+    crop_dir = blobs.base_dir / "M"
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    abandoned_crop = crop_dir / ".crop-abandoned.tmp"
+    abandoned_crop.write_bytes(b"biometric-bytes")
+    abandoned_meta = tmp_path / ".faceprints-abandoned.tmp"
+    abandoned_meta.write_text('{"leaked": true}')
+    store.add_sample("M", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    assert not abandoned_crop.exists()
+    assert not abandoned_meta.exists()
+
+    # 2. SIGKILL after delete unlinks crop but before final _write(): deletion intent is ALREADY durable,
+    #    so reopening blocks merge(M, N) and retry delete(M) completes cleanly.
+    orig_write = store._write
+    writes = {"n": 0}
+    def _sigkill_after_unlink(d: dict[str, Any]) -> None:
+        writes["n"] += 1
+        if writes["n"] == 2:
+            raise BaseException("simulated SIGKILL before finalize")
+        orig_write(d)
+    monkeypatch.setattr(store, "_write", _sigkill_after_unlink)
+    with pytest.raises(BaseException, match="simulated SIGKILL"):
+        store.delete("M", blob_store=blobs)
+    monkeypatch.setattr(store, "_write", orig_write)
+
+    reopened = Store(tmp_path)
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        reopened.merge("M", "N", blob_store=blobs)
+    assert reopened.delete("M", blob_store=blobs) is True
+    assert reopened.get("M") is None
+    assert list(blobs.base_dir.rglob(".crop-*.tmp")) == []
+    assert list(tmp_path.glob(".faceprints-*.tmp")) == []
+
+
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")

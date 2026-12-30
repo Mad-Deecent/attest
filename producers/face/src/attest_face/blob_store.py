@@ -109,6 +109,22 @@ class LocalDiskBlobStore:
                 return 1
             return 0
 
+    def cleanup_tmp(self) -> int:
+        """Remove abandoned ``.crop-*.tmp`` files left by crashed writes.
+
+        Callers hold the store's exclusive cross-process file lock so no live
+        writer's temp file can be removed.
+        """
+        if not self.base_dir.exists():
+            return 0
+        removed = 0
+        with self._lock:
+            for p in self.base_dir.rglob(".crop-*.tmp"):
+                if p.is_file():
+                    p.unlink()
+                    removed += 1
+        return removed
+
 
 def create_blob_store(storage_cfg: dict[str, Any] | None, data_dir: str | Path) -> BlobStore:
     """Create a BlobStore from config. Defaults to local disk under ``<dataDir>/refs``."""

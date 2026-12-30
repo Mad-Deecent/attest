@@ -198,6 +198,23 @@ class Store:
             "pendingDeletes": meta.get("pendingDeletes") or [],
         }
 
+    def _cleanup_tmp_files(self, blob_store: BlobStore | None = None) -> None:
+        """Remove abandoned ``.faceprints-*.tmp`` (and ``.crop-*.tmp``) files.
+
+        Must be called while holding ``self._lock`` and ``self._file_lock()``.
+        """
+        if self.dir.exists():
+            for p in self.dir.glob(".faceprints-*.tmp"):
+                if p.is_file():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        if blob_store is not None:
+            cleanup = getattr(blob_store, "cleanup_tmp", None)
+            if callable(cleanup):
+                cleanup()
+
     def _write(self, data: dict[str, Any]) -> None:
         self._ensure_dir()
         fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".faceprints-", suffix=".tmp")
@@ -293,6 +310,7 @@ class Store:
         _check_identity_id(identity)
         vec = _unit(embedding)
         with self._lock, self._file_lock():
+            self._cleanup_tmp_files()
             prints, meta = self._split(self._read())
             if identity in meta["merges"]:
                 raise ValueError(f"identity {identity!r} was already merged and cannot be written")
@@ -344,6 +362,7 @@ class Store:
         written_key = ""
 
         with self._lock, self._file_lock():
+            self._cleanup_tmp_files(blob_store)
             prints, meta = self._split(self._read())
             if identity in meta["merges"]:
                 raise ValueError(f"identity {identity!r} was already merged and cannot be written")
@@ -473,6 +492,7 @@ class Store:
             raise ValueError("cannot merge an identity into itself")
 
         with self._lock, self._file_lock():
+            self._cleanup_tmp_files(blob_store)
             prints, meta = self._split(self._read())
             merges: dict[str, Any] = meta["merges"]
 
@@ -596,6 +616,7 @@ class Store:
     def delete(self, identity: str, *, blob_store: BlobStore | None = None) -> bool:
         _check_identity_id(identity)
         with self._lock, self._file_lock():
+            self._cleanup_tmp_files(blob_store)
             prints, meta = self._split(self._read())
             raw = prints.get(identity)
             raw_keys = [str(r.get("blobKey", "")) for r in (raw or {}).get("refs", []) if r.get("blobKey")]
@@ -628,14 +649,17 @@ class Store:
                     if other_keys and any(k.startswith(f"{identity}/") for k in other_keys):
                         sweep_prefix = ""
                     self._enqueue_pending(meta, keys, owner=identity, prefix=sweep_prefix, reason="delete")
+                    # Persist deletion intent BEFORE unlinking any blob so SIGKILL
+                    # mid-delete leaves a durable marker that blocks merges.
+                    self._write(self._compose(prints, meta))
                 _, err = self._drain_pending_for(blob_store, meta, _is_mine)
-                self._write(self._compose(prints, meta))
                 if err is not None:
+                    self._write(self._compose(prints, meta))
                     raise err
 
             if raw is not None:
                 del prints[identity]
-                self._write(self._compose(prints, meta))
+            self._write(self._compose(prints, meta))
             return True
 
     def all(self) -> list[Faceprint]:
