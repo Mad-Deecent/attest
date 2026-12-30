@@ -323,7 +323,13 @@ func (l *live) oryAdminRole() string {
 func (s *Server) oryAdminStatus(w http.ResponseWriter, r *http.Request, _ Principal) {
 	l := s.cur()
 	kratosURL := ""
-	if l.oidc != nil && l.oidc.cfg.KratosAdminURL != "" {
+	if r.URL.Query().Get("source") == "bundled" {
+		if l.settings.SetupComplete || s.bundledOry == nil || s.bundledOry.KratosAdminURL == "" {
+			reply(w, http.StatusOK, map[string]any{"supported": false})
+			return
+		}
+		kratosURL = s.bundledOry.KratosAdminURL
+	} else if l.oidc != nil && l.oidc.cfg.KratosAdminURL != "" {
 		kratosURL = l.oidc.cfg.KratosAdminURL
 	} else if !l.settings.SetupComplete && s.bundledOry != nil && s.bundledOry.KratosAdminURL != "" {
 		kratosURL = s.bundledOry.KratosAdminURL

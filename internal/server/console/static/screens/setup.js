@@ -73,6 +73,7 @@ export async function setupFlow(app) {
       return;
     }
     if (pf.input(s.form, e, s.settings?.bundledOry || null)) {
+      if (t.dataset.oryMode || t.dataset.kind) { s.adminCheckedFor = ''; s.adminStatus = null; s.error = ''; }
       draw(false);
       const sel = t.dataset.kind ? `[data-kind="${t.dataset.kind}"]`
         : t.dataset.oryMode ? `[data-ory-mode="${t.dataset.oryMode}"]`
@@ -90,6 +91,7 @@ export async function setupFlow(app) {
     if (t.closest('[data-reconnect]')) { s.reconnect = true; s.form = pf.blank(s.settings.provider, s.settings?.bundledOry || null); draw(false); app.querySelector('input')?.focus(); return; }
     if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; s.adminCheckedFor = ''; draw(); return; }
     if (t.closest('[data-create-admin]')) { await createFirstAdmin(s, draw); return; }
+    if (t.closest('[data-retry-admin-status]')) { s.adminCheckedFor = ''; s.adminStatus = null; draw(false); return; }
   };
 
   app.onsubmit = async (e) => {
@@ -179,21 +181,27 @@ function providerIsBundled(s) {
   const b = s.settings?.bundledOry;
   return !!(p && b && p.kind === 'ory' &&
     normURL(p.issuer) === normURL(b.hydraPublicUrl) &&
-    normURL(p.hydraAdminUrl) === normURL(b.hydraAdminUrl));
+    normURL(p.hydraAdminUrl) === normURL(b.hydraAdminUrl) &&
+    normURL(p.kratosAdminUrl) === normURL(b.kratosAdminUrl) &&
+    normURL(p.kratosPublicUrl) === normURL(b.kratosPublicUrl));
 }
 
 /** @param {SetupState} s @param {() => void} redraw */
 async function maybeLoadAdminStatus(s, redraw) {
-  const kratosURL = s.settings?.provider?.kind === 'ory' && s.settings?.provider?.kratosAdminUrl
-    ? s.settings.provider.kratosAdminUrl
-    : s.settings?.bundledOry?.kratosAdminUrl || '';
+  const bundled = isBundledReady(s);
+  const kratosURL = bundled
+    ? s.settings?.bundledOry?.kratosAdminUrl || ''
+    : s.settings?.provider?.kind === 'ory' && s.settings?.provider?.kratosAdminUrl
+      ? s.settings.provider.kratosAdminUrl
+      : '';
   if (!kratosURL) return;
-  const key = `${s.settings?.provider?.issuer || ''}|${kratosURL}`;
+  const src = bundled ? 'bundled' : 'provider';
+  const key = `${src}|${kratosURL}`;
   if (s.adminLoading || s.adminCheckedFor === key) return;
   s.adminCheckedFor = key;
   s.adminLoading = true;
   try {
-    s.adminStatus = await get('/v1/settings/ory/admin-status');
+    s.adminStatus = await get(bundled ? '/v1/settings/ory/admin-status?source=bundled' : '/v1/settings/ory/admin-status');
   } catch (e) {
     s.adminStatus = { supported: false, error: plain(e) };
   }
@@ -203,8 +211,12 @@ async function maybeLoadAdminStatus(s, redraw) {
 
 /** @param {SetupState} s @param {(focus?: boolean) => void} draw */
 async function finishBundled(s, draw) {
+  if (!s.adminStatus?.supported) {
+    s.error = s.adminStatus?.error || 'Still checking administrator status. Please wait a moment and try again.';
+    return false;
+  }
   const af = s.adminForm;
-  const needsAdmin = s.adminStatus?.supported && s.adminStatus.adminCount === 0;
+  const needsAdmin = s.adminStatus.adminCount === 0;
   if (needsAdmin) {
     const email = af.email.trim();
     if (!email || !email.includes('@')) { s.error = 'Enter a valid email address for your administrator account.'; return false; }
@@ -371,6 +383,7 @@ function view(s) {
     const connected = p && !s.reconnect && !bundledReady;
     let extra = html``;
     let btnLabel = pf.submitLabel(s.form, s.settings.bundledOry || null);
+    let disableSubmit = s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry;
     if (bundledReady) {
       if (s.adminStatus?.supported && s.adminStatus.adminCount === 0) {
         const af = s.adminForm;
@@ -395,8 +408,14 @@ function view(s) {
       } else if (s.adminStatus?.supported && s.adminStatus.adminCount >= 1) {
         extra = html`<p class="consequence ok">Administrator account ready — sign in on the next screen.</p>`;
         btnLabel = s.busy ? 'Finishing…' : 'Finish setup & sign in';
+      } else if (s.adminStatus?.error) {
+        extra = html`<div class="consequence">${problem(s.adminStatus.error)}<div class="acts"><button class="btn" type="button" data-retry-admin-status>Retry check</button></div></div>`;
+        btnLabel = 'Finish setup & sign in';
+        disableSubmit = true;
       } else {
-        btnLabel = s.busy ? 'Finishing…' : 'Finish setup & sign in';
+        extra = html`<p class="note">Checking built-in identity status…</p>`;
+        btnLabel = 'Checking…';
+        disableSubmit = true;
       }
     }
     body = html`<form data-step="3" novalidate>
@@ -407,7 +426,7 @@ function view(s) {
           ${s.form.changes.length ? pf.changesView(s.form.changes, s.form.adminRole, 'What attest did') : ''}
           <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><span class="btns"><button class="btn quiet" type="button" data-reconnect>Connect again</button><button class="btn primary" type="button" data-next>Continue</button></span></div>`
         : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl, bundledOry: s.settings.bundledOry || null })}${extra}${err}
-          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${(s.form.busy || s.busy) ? raw('aria-busy="true"') : ''} ${(s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry) ? raw('disabled') : ''}>${btnLabel}</button></div>`}
+          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${(s.form.busy || s.busy) ? raw('aria-busy="true"') : ''} ${disableSubmit ? raw('disabled') : ''}>${btnLabel}</button></div>`}
       </form>`;
   } else {
     const p = s.settings.provider || {};
