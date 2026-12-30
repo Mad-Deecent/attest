@@ -117,6 +117,21 @@ jobs:
                           assert len(mounts) == 1 and mounts[0]["subPath"] == sub
               print(f"ory.bundled ({mode}) checks passed")
           PY
+      - name: Verify attest.secrets.existingSecret renders ATTEST_SECRETS_KEY via secretKeyRef
+        run: |
+          helm template attest charts/attest \
+            --set attest.secrets.existingSecret=attest-secrets > /tmp/secrets-ref.yaml
+          python3 - <<'PY'
+          import yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/secrets-ref.yaml")) if d]
+          dep = next(d for d in docs if d["kind"] == "Deployment")
+          c = dep["spec"]["template"]["spec"]["containers"][0]
+          env = next(e for e in c["env"] if e["name"] == "ATTEST_SECRETS_KEY")
+          assert "value" not in env, "ATTEST_SECRETS_KEY must not be inline"
+          assert env["valueFrom"]["secretKeyRef"]["name"] == "attest-secrets"
+          assert env["valueFrom"]["secretKeyRef"]["key"] == "secretsKey"
+          print("attest.secrets.existingSecret secretKeyRef verified")
+          PY
 
   playwright-uat:
     runs-on: ubuntu-latest

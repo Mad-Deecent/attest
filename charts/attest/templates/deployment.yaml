@@ -129,8 +129,15 @@ spec:
             {{- with .Values.attest.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.ory.bundled.enabled .Values.extraEnv }}
+          {{- if or .Values.ory.bundled.enabled .Values.attest.secrets.existingSecret .Values.extraEnv }}
           env:
+            {{- if .Values.attest.secrets.existingSecret }}
+            - name: ATTEST_SECRETS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.attest.secrets.existingSecret }}
+                  key: {{ default "secretsKey" .Values.attest.secrets.key }}
+            {{- end }}
             {{- if .Values.ory.bundled.enabled }}
             - name: ATTEST_ORY_HYDRA_PUBLIC_URL
               value: {{ trimSuffix "/" (required "ory.bundled.hydraPublicUrl is required when ory.bundled.enabled=true" .Values.ory.bundled.hydraPublicUrl) | quote }}

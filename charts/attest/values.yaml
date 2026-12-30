@@ -71,6 +71,11 @@ attest:
   listen: ""
   dataFile: /var/lib/attest/attest.json
   resetSetup: false
+  # Optional out-of-band Secret holding a 32-byte base64/hex AES-256-GCM master key
+  # (ATTEST_SECRETS_KEY) for encrypting integration API keys and webhook secrets at rest.
+  secrets:
+    existingSecret: ""
+    key: secretsKey
   extraArgs: []
 
 extraEnv: []

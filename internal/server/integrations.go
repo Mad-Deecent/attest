@@ -1,22 +1,30 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/mad-deecent/attest/internal/integration"
+	"github.com/mad-deecent/attest/internal/secretbox"
 )
 
 func (s *Server) integrationRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/integrations", s.asConsoleAdmin(s.listIntegrations))
 	mux.HandleFunc("POST /v1/integrations", s.asConsoleAdmin(s.createIntegration))
+	mux.HandleFunc("POST /v1/integrations/probe", s.asConsoleAdmin(s.probeIntegration))
 	mux.HandleFunc("GET /v1/integrations/coverage", s.asConsoleAdmin(s.integrationCoverage))
 	mux.HandleFunc("PUT /v1/integrations/{id}", s.asConsoleAdmin(s.updateIntegration))
 	mux.HandleFunc("DELETE /v1/integrations/{id}", s.asConsoleAdmin(s.deleteIntegration))
+	mux.HandleFunc("POST /v1/integrations/{id}/discover", s.asConsoleAdmin(s.discoverIntegration))
 	mux.HandleFunc("POST /v1/integrations/{id}/promote", s.asConsoleAdmin(s.promoteIntegration))
 	mux.HandleFunc("POST /v1/integrations/{id}/shadow", s.asConsoleAdmin(s.shadowIntegration))
+	mux.HandleFunc("PUT /v1/integrations/{id}/devices", s.asConsoleAdmin(s.setIntegrationDevices))
 	mux.HandleFunc("PUT /v1/integrations/{id}/cameras", s.asConsoleAdmin(s.setIntegrationCameras))
 	mux.HandleFunc("PUT /v1/integrations/{id}/aliases", s.asConsoleAdmin(s.setIntegrationAliases))
 	mux.HandleFunc("GET /v1/integrations/{id}/shadow-events", s.asConsoleAdmin(s.listShadowEvents))
@@ -26,12 +34,70 @@ func (s *Server) integrationRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/ingest/webhooks/{id}", s.ingestWebhook)
 }
 
+func apiKeyAAD(id string) string        { return "integration:" + id + ":apiKey" }
+func webhookSecretAAD(id string) string { return "integration:" + id + ":webhookSecret" }
+
+// integrationView is the write-only HTTP projection of integration.Integration.
+// It never exposes plaintext or encrypted credentials to the browser.
+type integrationView struct {
+	ID                      string                       `json:"id"`
+	Name                    string                       `json:"name"`
+	Kind                    string                       `json:"kind"`
+	Host                    string                       `json:"host,omitempty"`
+	Protocol                string                       `json:"protocol,omitempty"`
+	Endpoint                string                       `json:"endpoint,omitempty"`
+	AllowSelfSignedTLS      bool                         `json:"allowSelfSignedTls,omitempty"`
+	APIKeyConfigured        bool                         `json:"apiKeyConfigured"`
+	WebhookSecretConfigured bool                         `json:"webhookSecretConfigured"`
+	SecretsKeyReady         bool                         `json:"secretsKeyReady"`
+	Calibration             string                       `json:"calibration,omitempty"`
+	Mode                    string                       `json:"mode"`
+	Modality                string                       `json:"modality,omitempty"`
+	EnrollURL               string                       `json:"enrollUrl,omitempty"`
+	ErasureHook             string                       `json:"erasureHook,omitempty"`
+	Devices                 []integration.Device         `json:"devices,omitempty"`
+	IgnoredDeviceIDs        []string                     `json:"ignoredDeviceIds,omitempty"`
+	Cameras                 []integration.Camera         `json:"cameras,omitempty"`
+	Aliases                 []integration.SourceAlias    `json:"aliases,omitempty"`
+	Discovery               *integration.DiscoveryStatus `json:"discovery,omitempty"`
+	CreatedAt               time.Time                    `json:"createdAt"`
+	UpdatedAt               time.Time                    `json:"updatedAt"`
+}
+
+func (s *Server) toIntegrationView(ig integration.Integration) integrationView {
+	return integrationView{
+		ID:                      ig.ID,
+		Name:                    ig.Name,
+		Kind:                    ig.Kind,
+		Host:                    ig.Host,
+		Protocol:                ig.Protocol,
+		Endpoint:                ig.Endpoint,
+		AllowSelfSignedTLS:      ig.AllowSelfSignedTLS,
+		APIKeyConfigured:        ig.APIKeyEncrypted != "",
+		WebhookSecretConfigured: ig.WebhookSecret != "",
+		SecretsKeyReady:         s.secrets != nil,
+		Calibration:             ig.Calibration,
+		Mode:                    ig.Mode,
+		Modality:                ig.Modality,
+		EnrollURL:               ig.EnrollURL,
+		ErasureHook:             ig.ErasureHook,
+		Devices:                 ig.Devices,
+		IgnoredDeviceIDs:        ig.IgnoredDeviceIDs,
+		Cameras:                 ig.Cameras,
+		Aliases:                 ig.Aliases,
+		Discovery:               s.discovery.Status(ig.ID),
+		CreatedAt:               ig.CreatedAt,
+		UpdatedAt:               ig.UpdatedAt,
+	}
+}
+
 func (s *Server) listIntegrations(w http.ResponseWriter, _ *http.Request, _ Principal) {
 	list := s.cur().settings.Integrations
-	if list == nil {
-		list = []integration.Integration{}
+	out := make([]integrationView, len(list))
+	for i, ig := range list {
+		out[i] = s.toIntegrationView(ig)
 	}
-	reply(w, http.StatusOK, list)
+	reply(w, http.StatusOK, out)
 }
 
 func (s *Server) integrationCoverage(w http.ResponseWriter, _ *http.Request, _ Principal) {
@@ -42,20 +108,140 @@ func (s *Server) listShadowEvents(w http.ResponseWriter, r *http.Request, _ Prin
 	reply(w, http.StatusOK, s.shadowLog.List(r.PathValue("id")))
 }
 
+type integrationInput struct {
+	ID                 string                    `json:"id"`
+	Name               string                    `json:"name"`
+	Kind               string                    `json:"kind"`
+	Host               string                    `json:"host"`
+	Protocol           string                    `json:"protocol"`
+	Endpoint           string                    `json:"endpoint"`
+	AllowSelfSignedTLS *bool                     `json:"allowSelfSignedTls"`
+	APIKey             string                    `json:"apiKey"`
+	WebhookSecret      string                    `json:"webhookSecret"`
+	Calibration        string                    `json:"calibration"`
+	// Accepted for backward compatibility and ignored; integrations always start in shadow mode.
+	Mode               string                    `json:"mode"`
+	Modality           string                    `json:"modality"`
+	EnrollURL          string                    `json:"enrollUrl"`
+	ErasureHook        string                    `json:"erasureHook"`
+	Devices            []integration.Device      `json:"devices"`
+	IgnoredDeviceIDs   []string                  `json:"ignoredDeviceIds"`
+	Cameras            []integration.Camera      `json:"cameras"`
+	Aliases            []integration.SourceAlias `json:"aliases"`
+}
+
+func (s *Server) sealAPIKey(id, plaintext string) (string, error) {
+	if s.secrets == nil {
+		return "", statusError{http.StatusConflict, "ATTEST_SECRETS_KEY must be configured on the server before storing integration API keys"}
+	}
+	sealed, err := s.secrets.Seal(plaintext, apiKeyAAD(id))
+	if err != nil {
+		return "", statusError{http.StatusInternalServerError, "could not encrypt API key"}
+	}
+	return sealed, nil
+}
+
+func (s *Server) openAPIKey(ig integration.Integration) (string, error) {
+	if ig.APIKeyEncrypted == "" {
+		return "", statusError{http.StatusConflict, "no API key is stored for this integration"}
+	}
+	if s.secrets == nil {
+		return "", statusError{http.StatusConflict, "ATTEST_SECRETS_KEY is required to decrypt stored integration credentials"}
+	}
+	plain, err := s.secrets.Open(ig.APIKeyEncrypted, apiKeyAAD(ig.ID))
+	if err != nil {
+		return "", statusError{http.StatusInternalServerError, "could not decrypt stored API key"}
+	}
+	return plain, nil
+}
+
+func (s *Server) sealWebhookSecret(id, plaintext string) (string, error) {
+	if s.secrets == nil {
+		return "", statusError{http.StatusConflict, "ATTEST_SECRETS_KEY must be configured on the server before storing webhook secrets"}
+	}
+	sealed, err := s.secrets.Seal(plaintext, webhookSecretAAD(id))
+	if err != nil {
+		return "", statusError{http.StatusInternalServerError, "could not encrypt webhook secret"}
+	}
+	return sealed, nil
+}
+
+func (s *Server) openWebhookSecret(ig integration.Integration) (string, error) {
+	if !secretbox.IsSealed(ig.WebhookSecret) {
+		return ig.WebhookSecret, nil
+	}
+	if s.secrets == nil {
+		return "", errors.New("webhook secret is encrypted but ATTEST_SECRETS_KEY is not configured")
+	}
+	return s.secrets.Open(ig.WebhookSecret, webhookSecretAAD(ig.ID))
+}
+
 func (s *Server) createIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
-	var ig integration.Integration
-	if !decode(w, r, &ig) {
+	var in integrationInput
+	if !decode(w, r, &in) {
 		return
 	}
-	if ig.ID == "" || ig.Name == "" {
+	in.ID = strings.TrimSpace(in.ID)
+	in.Name = strings.TrimSpace(in.Name)
+	if in.ID == "" || in.Name == "" {
 		fail(w, http.StatusBadRequest, "id and name are required")
 		return
 	}
-	if ig.Kind == "" {
-		ig.Kind = integration.KindCustom
+	if in.Kind == "" {
+		in.Kind = integration.KindCustom
 	}
-	// New integrations always start in shadow mode until explicitly promoted.
-	ig.Mode = integration.ModeShadow
+	ig := integration.Integration{
+		ID:               in.ID,
+		Name:             in.Name,
+		Kind:             in.Kind,
+		Host:             strings.TrimSpace(in.Host),
+		Protocol:         strings.TrimSpace(in.Protocol),
+		Endpoint:         strings.TrimSpace(in.Endpoint),
+		Calibration:      strings.TrimSpace(in.Calibration),
+		Modality:         strings.TrimSpace(in.Modality),
+		EnrollURL:        strings.TrimSpace(in.EnrollURL),
+		ErasureHook:      strings.TrimSpace(in.ErasureHook),
+		Devices:          in.Devices,
+		IgnoredDeviceIDs: dedupeStrings(in.IgnoredDeviceIDs),
+		Cameras:          in.Cameras,
+		Aliases:          in.Aliases,
+		// New integrations always start in shadow mode until explicitly promoted.
+		Mode: integration.ModeShadow,
+	}
+	if in.AllowSelfSignedTLS != nil {
+		ig.AllowSelfSignedTLS = *in.AllowSelfSignedTLS
+	}
+	if key := strings.TrimSpace(in.APIKey); key != "" {
+		sealed, err := s.sealAPIKey(ig.ID, key)
+		if err != nil {
+			var se statusError
+			if errors.As(err, &se) {
+				fail(w, se.status, se.msg)
+				return
+			}
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ig.APIKeyEncrypted = sealed
+	}
+	if ws := strings.TrimSpace(in.WebhookSecret); ws != "" {
+		sealed, err := s.sealWebhookSecret(ig.ID, ws)
+		if err != nil {
+			var se statusError
+			if errors.As(err, &se) {
+				fail(w, se.status, se.msg)
+				return
+			}
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ig.WebhookSecret = sealed
+	}
+	if len(ig.Devices) > 0 {
+		integration.SyncCamerasFromDevices(&ig)
+	} else if len(ig.Cameras) > 0 {
+		integration.SyncDevicesFromCameras(&ig)
+	}
 	now := s.now()
 	ig.CreatedAt, ig.UpdatedAt = now, now
 	if _, ok := s.update(w, func(st *Settings) error {
@@ -67,7 +253,7 @@ func (s *Server) createIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	}); !ok {
 		return
 	}
-	reply(w, http.StatusCreated, ig)
+	reply(w, http.StatusCreated, s.toIntegrationView(ig))
 }
 
 func (s *Server) mutateIntegration(w http.ResponseWriter, id string, fn func(*integration.Integration) error) (integration.Integration, bool) {
@@ -81,6 +267,8 @@ func (s *Server) mutateIntegration(w http.ResponseWriter, id string, fn func(*in
 		ig := next[idx]
 		ig.Cameras = slices.Clone(ig.Cameras)
 		ig.Aliases = slices.Clone(ig.Aliases)
+		ig.Devices = slices.Clone(ig.Devices)
+		ig.IgnoredDeviceIDs = slices.Clone(ig.IgnoredDeviceIDs)
 		if err := fn(&ig); err != nil {
 			return err
 		}
@@ -94,28 +282,60 @@ func (s *Server) mutateIntegration(w http.ResponseWriter, id string, fn func(*in
 }
 
 func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
-	var body integration.Integration
+	var body integrationInput
 	if !decode(w, r, &body) {
 		return
 	}
 	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
+		newKey := strings.TrimSpace(body.APIKey)
+		// Bind stored encrypted API keys to their original host and TLS policy.
+		// Changing destination or TLS trust requires supplying a fresh key.
+		if cur.APIKeyEncrypted != "" && newKey == "" {
+			if body.Host != "" && strings.TrimSpace(body.Host) != cur.Host {
+				return statusError{http.StatusConflict, "provide a new apiKey when changing host"}
+			}
+			if body.AllowSelfSignedTLS != nil && *body.AllowSelfSignedTLS != cur.AllowSelfSignedTLS {
+				return statusError{http.StatusConflict, "provide a new apiKey when changing TLS verification settings"}
+			}
+		}
 		if body.Name != "" {
-			cur.Name = body.Name
+			cur.Name = strings.TrimSpace(body.Name)
 		}
 		if body.Host != "" {
-			cur.Host = body.Host
+			cur.Host = strings.TrimSpace(body.Host)
 		}
 		if body.Endpoint != "" {
-			cur.Endpoint = body.Endpoint
+			cur.Endpoint = strings.TrimSpace(body.Endpoint)
 		}
 		if body.Protocol != "" {
-			cur.Protocol = body.Protocol
+			cur.Protocol = strings.TrimSpace(body.Protocol)
 		}
 		if body.Calibration != "" {
-			cur.Calibration = body.Calibration
+			cur.Calibration = strings.TrimSpace(body.Calibration)
 		}
-		if body.WebhookSecret != "" {
-			cur.WebhookSecret = body.WebhookSecret
+		if body.AllowSelfSignedTLS != nil {
+			cur.AllowSelfSignedTLS = *body.AllowSelfSignedTLS
+		}
+		if newKey != "" {
+			sealed, err := s.sealAPIKey(cur.ID, newKey)
+			if err != nil {
+				return err
+			}
+			cur.APIKeyEncrypted = sealed
+		}
+		if ws := strings.TrimSpace(body.WebhookSecret); ws != "" {
+			sealed, err := s.sealWebhookSecret(cur.ID, ws)
+			if err != nil {
+				return err
+			}
+			cur.WebhookSecret = sealed
+		}
+		if body.Devices != nil {
+			cur.Devices = body.Devices
+			integration.SyncCamerasFromDevices(cur)
+		}
+		if body.IgnoredDeviceIDs != nil {
+			cur.IgnoredDeviceIDs = dedupeStrings(body.IgnoredDeviceIDs)
 		}
 		cur.EnrollURL = body.EnrollURL
 		cur.ErasureHook = body.ErasureHook
@@ -124,7 +344,8 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	if !ok {
 		return
 	}
-	reply(w, http.StatusOK, ig)
+	s.discovery.Reconcile(ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
 func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -140,6 +361,7 @@ func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	}); !ok {
 		return
 	}
+	s.discovery.Delete(id)
 	s.fusion.RetireSource(id)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -152,7 +374,7 @@ func (s *Server) promoteIntegration(w http.ResponseWriter, r *http.Request, _ Pr
 	if !ok {
 		return
 	}
-	reply(w, http.StatusOK, ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
 func (s *Server) shadowIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -164,7 +386,184 @@ func (s *Server) shadowIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		return
 	}
 	s.fusion.RetireSource(ig.ID)
-	reply(w, http.StatusOK, ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
+}
+
+func (s *Server) probeIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
+	var body struct {
+		IntegrationID      string `json:"integrationId"`
+		Kind               string `json:"kind"`
+		Host               string `json:"host"`
+		APIKey             string `json:"apiKey"`
+		AllowSelfSignedTLS *bool  `json:"allowSelfSignedTls"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	var existing *integration.Integration
+	if id := strings.TrimSpace(body.IntegrationID); id != "" {
+		igs := s.cur().settings.Integrations
+		idx := slices.IndexFunc(igs, func(x integration.Integration) bool { return x.ID == id })
+		if idx < 0 {
+			fail(w, http.StatusNotFound, "no such integration")
+			return
+		}
+		cp := igs[idx]
+		existing = &cp
+	}
+
+	kind := strings.TrimSpace(body.Kind)
+	host := strings.TrimSpace(body.Host)
+	apiKey := strings.TrimSpace(body.APIKey)
+	var allowSelfSigned bool
+	if apiKey == "" && existing != nil {
+		// Never send a stored encrypted key to a caller-overridden kind, host, or TLS policy.
+		if kind != "" && kind != existing.Kind {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing integration kind")
+			return
+		}
+		if host != "" && host != existing.Host {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing host")
+			return
+		}
+		if body.AllowSelfSignedTLS != nil && *body.AllowSelfSignedTLS != existing.AllowSelfSignedTLS {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing TLS verification settings")
+			return
+		}
+		kind = existing.Kind
+		host = existing.Host
+		allowSelfSigned = existing.AllowSelfSignedTLS
+		opened, err := s.openAPIKey(*existing)
+		if err != nil {
+			var se statusError
+			if errors.As(err, &se) {
+				fail(w, se.status, se.msg)
+				return
+			}
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		apiKey = opened
+	} else {
+		if existing != nil {
+			if kind == "" {
+				kind = existing.Kind
+			}
+			if host == "" {
+				host = existing.Host
+			}
+			allowSelfSigned = existing.AllowSelfSignedTLS
+		}
+		if body.AllowSelfSignedTLS != nil {
+			allowSelfSigned = *body.AllowSelfSignedTLS
+		}
+	}
+	conn, ok := s.connectors.Get(kind)
+	if !ok {
+		fail(w, http.StatusBadRequest, "no connector available for integration kind: "+kind)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	snap, err := conn.Discover(ctx, integration.ConnectionConfig{
+		Host:               host,
+		APIKey:             apiKey,
+		AllowSelfSignedTLS: allowSelfSigned,
+	})
+	if err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	devices := snap.Devices
+	if existing != nil {
+		devices = integration.AnnotateDeviceStatus(*existing, snap.Devices)
+	} else {
+		for i := range devices {
+			devices[i].SyncStatus = "new"
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	reply(w, http.StatusOK, map[string]any{
+		"probe":           snap.Probe,
+		"probedAt":        snap.ProbedAt,
+		"devices":         devices,
+		"secretsKeyReady": s.secrets != nil,
+	})
+}
+
+func (s *Server) discoverIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
+	id := r.PathValue("id")
+	igs := s.cur().settings.Integrations
+	idx := slices.IndexFunc(igs, func(x integration.Integration) bool { return x.ID == id })
+	if idx < 0 {
+		fail(w, http.StatusNotFound, "no such integration")
+		return
+	}
+	ig := igs[idx]
+	conn, ok := s.connectors.Get(ig.Kind)
+	if !ok {
+		fail(w, http.StatusBadRequest, "no connector available for integration kind: "+ig.Kind)
+		return
+	}
+	apiKey, err := s.openAPIKey(ig)
+	if err != nil {
+		var se statusError
+		if errors.As(err, &se) {
+			fail(w, se.status, se.msg)
+			return
+		}
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	snap, err := conn.Discover(ctx, integration.ConnectionConfig{
+		Host:               ig.Host,
+		APIKey:             apiKey,
+		AllowSelfSignedTLS: ig.AllowSelfSignedTLS,
+	})
+	if err != nil {
+		s.publishDiscoveryError(ig, s.now(), err.Error())
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	status, ok := s.publishDiscoverySnapshot(ig, snap)
+	if !ok {
+		fail(w, http.StatusConflict, "integration changed or was removed during discovery; please retry")
+		return
+	}
+	annotated := integration.AnnotateDeviceStatus(ig, snap.Devices)
+	w.Header().Set("Cache-Control", "no-store")
+	reply(w, http.StatusOK, map[string]any{
+		"probe":           snap.Probe,
+		"devices":         annotated,
+		"newDevicesCount": status.NewDevicesCount,
+		"newDevices":      status.NewDevices,
+		"lastCheckedAt":   status.LastCheckedAt,
+	})
+}
+
+func (s *Server) setIntegrationDevices(w http.ResponseWriter, r *http.Request, _ Principal) {
+	var body struct {
+		Devices          []integration.Device `json:"devices"`
+		IgnoredDeviceIDs []string             `json:"ignoredDeviceIds"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
+		cur.Devices = body.Devices
+		if body.IgnoredDeviceIDs != nil {
+			cur.IgnoredDeviceIDs = dedupeStrings(body.IgnoredDeviceIDs)
+		}
+		integration.SyncCamerasFromDevices(cur)
+		return nil
+	})
+	if !ok {
+		return
+	}
+	s.discovery.Reconcile(ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
 func (s *Server) setIntegrationCameras(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -176,12 +575,14 @@ func (s *Server) setIntegrationCameras(w http.ResponseWriter, r *http.Request, _
 	}
 	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
 		cur.Cameras = body.Cameras
+		integration.SyncDevicesFromCameras(cur)
 		return nil
 	})
 	if !ok {
 		return
 	}
-	reply(w, http.StatusOK, ig)
+	s.discovery.Reconcile(ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
 func (s *Server) setIntegrationAliases(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -203,7 +604,94 @@ func (s *Server) setIntegrationAliases(w http.ResponseWriter, r *http.Request, _
 	if !ok {
 		return
 	}
-	reply(w, http.StatusOK, ig)
+	reply(w, http.StatusOK, s.toIntegrationView(ig))
+}
+
+// StartDiscovery runs periodic background device discovery for all integrations
+// that have a registered connector and an encrypted API key. Newly discovered
+// devices are only surfaced via DiscoveryStatus — never auto-activated.
+func (s *Server) StartDiscovery(ctx context.Context) {
+	if s.discoveryInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(s.discoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.RunDiscoveryOnce(ctx)
+		}
+	}
+}
+
+func matchesDiscoveryIdentity(cur, orig integration.Integration) bool {
+	return cur.CreatedAt.Equal(orig.CreatedAt) &&
+		cur.Host == orig.Host &&
+		cur.Kind == orig.Kind &&
+		cur.AllowSelfSignedTLS == orig.AllowSelfSignedTLS &&
+		cur.APIKeyEncrypted == orig.APIKeyEncrypted
+}
+
+func (s *Server) publishDiscoverySnapshot(orig integration.Integration, snap integration.DiscoverySnapshot) (integration.DiscoveryStatus, bool) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	curList := s.cur().settings.Integrations
+	idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == orig.ID })
+	if idx < 0 || !matchesDiscoveryIdentity(curList[idx], orig) {
+		return integration.DiscoveryStatus{}, false
+	}
+	return s.discovery.UpdateSnapshot(curList[idx], snap), true
+}
+
+func (s *Server) publishDiscoveryError(orig integration.Integration, at time.Time, errMsg string) bool {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	curList := s.cur().settings.Integrations
+	idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == orig.ID })
+	if idx < 0 || !matchesDiscoveryIdentity(curList[idx], orig) {
+		return false
+	}
+	s.discovery.RecordError(orig.ID, at, errMsg)
+	return true
+}
+
+// RunDiscoveryOnce executes one discovery pass across all eligible integrations.
+func (s *Server) RunDiscoveryOnce(ctx context.Context) {
+	if s.secrets == nil {
+		return
+	}
+	igs := slices.Clone(s.cur().settings.Integrations)
+	for _, ig := range igs {
+		if ctx.Err() != nil {
+			return
+		}
+		if ig.APIKeyEncrypted == "" || ig.Host == "" {
+			continue
+		}
+		conn, ok := s.connectors.Get(ig.Kind)
+		if !ok {
+			continue
+		}
+		apiKey, err := s.openAPIKey(ig)
+		if err != nil {
+			s.publishDiscoveryError(ig, s.now(), "stored API key could not be decrypted")
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		snap, err := conn.Discover(reqCtx, integration.ConnectionConfig{
+			Host:               ig.Host,
+			APIKey:             apiKey,
+			AllowSelfSignedTLS: ig.AllowSelfSignedTLS,
+		})
+		cancel()
+		if err != nil {
+			s.publishDiscoveryError(ig, s.now(), err.Error())
+			continue
+		}
+		s.publishDiscoverySnapshot(ig, snap)
+	}
 }
 
 func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +703,12 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ig := igs[idx]
+	secret, err := s.openWebhookSecret(ig)
+	if err != nil {
+		log.Printf("webhook %s: open secret: %v", ig.ID, err)
+		fail(w, http.StatusInternalServerError, "webhook verification unavailable")
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		fail(w, http.StatusBadRequest, "could not read body")
@@ -223,7 +717,7 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	sigHeader := r.Header.Get("X-Attest-Signature")
 	tsHeader := r.Header.Get("X-Attest-Timestamp")
-	signedAt, macHex, err := integration.VerifyHMAC(ig.WebhookSecret, body, sigHeader, tsHeader, now)
+	signedAt, macHex, err := integration.VerifyHMAC(secret, body, sigHeader, tsHeader, now)
 	if err != nil {
 		fail(w, http.StatusUnauthorized, err.Error())
 		return
@@ -285,4 +779,21 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		"zone":       pe.Zone,
 		"llr":        pe.LLR,
 	})
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }

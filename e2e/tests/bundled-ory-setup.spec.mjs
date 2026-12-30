@@ -1,7 +1,21 @@
+import https from 'node:https';
 import { test, expect } from '@playwright/test';
+
+function postSelfSignedControl(urlStr) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(urlStr, { method: 'POST', rejectUnauthorized: false }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode || 0));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 const SETUP_CODE = process.env.ATTEST_SETUP_CODE || '';
 const BASE_URL = process.env.ATTEST_UAT_URL || 'http://127.0.0.1:18420';
+const PROTECT_HOST = process.env.PROTECT_UAT_HOST || '';
+const PROTECT_KEY = process.env.PROTECT_UAT_KEY || '';
 const ADMIN_EMAIL = 'admin@example.com';
 const ADMIN_PASSWORD = 'correct-horse-battery-staple-99';
 
@@ -139,4 +153,87 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   expect(cspViolations, `CSP violations detected on re-login: ${JSON.stringify(cspViolations)}`).toEqual([]);
   expect(pageErrors, `Page errors detected on re-login: ${pageErrors.join(' | ')}`).toEqual([]);
   expect(consoleErrors, `Console errors detected on re-login: ${consoleErrors.join(' | ')}`).toEqual([]);
+
+  // 7. UniFi Protect connector: Test -> categorized picker modal -> encrypted key -> auto-discovery.
+  if (!PROTECT_HOST || !PROTECT_KEY) {
+    throw new Error('PROTECT_UAT_HOST and PROTECT_UAT_KEY must be set (run via ./e2e/run-bundled-ory-uat.sh)');
+  }
+  await page.getByRole('link', { name: 'Sensors & Integrations' }).click();
+  await expect(page.getByRole('heading', { name: 'Sensors & Integrations' })).toBeVisible();
+
+  await page.getByRole('button', { name: '+ Connect integration' }).click();
+  const wiz = page.getByRole('dialog', { name: 'Connect integration' });
+  await expect(wiz).toBeVisible();
+
+  await wiz.locator('input[name="host"]').fill(PROTECT_HOST);
+  await wiz.locator('input[name="apiKey"]').fill(PROTECT_KEY);
+  await wiz.locator('input[name="allowSelfSignedTls"]').check();
+  await wiz.getByRole('button', { name: 'Test connection & discover devices' }).click();
+
+  const picker = page.getByRole('dialog', { name: 'Select devices to sync' });
+  await expect(picker).toBeVisible();
+  await expect(picker).toContainText('Connected to UniFi Protect 7.4.119');
+  await expect(picker).toContainText('5 devices found');
+
+  // Online devices pre-selected (4), offline camera unchecked (1).
+  await expect(picker).toContainText('4 selected');
+
+  // Exercise Sync all, Clear all, and per-category Deselect all / Select all.
+  await picker.getByRole('button', { name: 'Sync all' }).click();
+  await expect(picker).toContainText('5 selected');
+
+  const camSection = picker.locator('section[data-cat="camera"]');
+  await camSection.getByRole('button', { name: 'Deselect all' }).click();
+  await expect(picker).toContainText('2 selected');
+  await camSection.getByRole('button', { name: 'Select all' }).click();
+  await expect(picker).toContainText('5 selected');
+
+  // Deselect the offline camera and edit a camera zone inline.
+  await picker.locator('input[data-pk-dev="cam-garage"]').uncheck();
+  await picker.locator('input[data-pk-zone="cam-living"]').fill('great-room');
+  await expect(picker).toContainText('4 selected');
+
+  await picker.getByRole('button', { name: 'Save & sync selected' }).click();
+  await expect(picker).toBeHidden();
+
+  // Verify encrypted key flag and zero plaintext leakage in API response.
+  const igsAfterCreate = await page.evaluate(async () => {
+    const r = await fetch('/v1/integrations');
+    return { status: r.status, text: await r.text() };
+  });
+  expect(igsAfterCreate.status).toBe(200);
+  expect(igsAfterCreate.text).not.toContain(PROTECT_KEY);
+  expect(igsAfterCreate.text).not.toContain('enc:v1:');
+  const parsedIgs = JSON.parse(igsAfterCreate.text);
+  expect(parsedIgs[0].apiKeyConfigured).toBe(true);
+  expect(parsedIgs[0].mode).toBe('shadow');
+  expect(parsedIgs[0].cameras.find((c) => c.id === 'cam-living').zone).toBe('great-room');
+
+  // Simulate adding 1 new camera + 1 new motion sensor mid-run and wait for background auto-discovery.
+  const addStatus = await postSelfSignedControl(`${PROTECT_HOST}/__control/add-devices`);
+  expect(addStatus).toBe(200);
+
+  await expect(page.getByText('+2 new devices discovered')).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Review new devices' }).click();
+  await expect(picker).toBeVisible();
+  await expect(picker).toContainText('NEW');
+
+  // Accept Office New, leave Laundry New unchecked (ignored).
+  await picker.locator('input[data-pk-dev="sen-laundry"]').uncheck();
+  await picker.getByRole('button', { name: 'Save & sync selected' }).click();
+  await expect(picker).toBeHidden();
+  await expect(page.getByText('+2 new devices discovered')).toBeHidden();
+
+  // Verify synced count grew by 1 (cam-office) and ignored sen-laundry stays suppressed.
+  const igsAfterSync = await page.evaluate(async () => {
+    const r = await fetch('/v1/integrations');
+    return r.json();
+  });
+  expect(igsAfterSync[0].discovery.newDevicesCount).toBe(0);
+  expect(igsAfterSync[0].devices.some((d) => d.id === 'cam-office')).toBe(true);
+  expect(igsAfterSync[0].ignoredDeviceIds).toContain('sen-laundry');
+
+  expect(cspViolations, `CSP violations detected in Protect flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
+  expect(pageErrors, `Page errors detected in Protect flow: ${pageErrors.join(' | ')}`).toEqual([]);
+  expect(consoleErrors, `Console errors detected in Protect flow: ${consoleErrors.join(' | ')}`).toEqual([]);
 });
