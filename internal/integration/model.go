@@ -166,6 +166,9 @@ type ShadowRecord struct {
 	ReceivedAt    time.Time `json:"receivedAt"`
 	CameraID      string    `json:"cameraId,omitempty"`
 	Zone          string    `json:"zone,omitempty"`
+	EventKind     string    `json:"eventKind,omitempty"`
+	Modality      string    `json:"modality,omitempty"`
+	Transport     string    `json:"transport,omitempty"` // stream | webhook
 	SourceLabel   string    `json:"sourceLabel,omitempty"`
 	IdentityID    string    `json:"identityId,omitempty"`
 	RawScore      float64   `json:"rawScore"`
@@ -184,12 +187,41 @@ type ZoneCoverage struct {
 }
 
 func (ig Integration) cameraZone(cameraID string) string {
+	return ig.DeviceZone(cameraID)
+}
+
+// DeviceZone looks up the configured zone for any tracked camera or sensor.
+func (ig Integration) DeviceZone(deviceID string) string {
 	for _, c := range ig.Cameras {
-		if c.ID == cameraID {
+		if c.ID == deviceID && c.Zone != "" {
 			return c.Zone
 		}
 	}
+	for _, d := range ig.Devices {
+		if d.ID == deviceID && d.Zone != "" {
+			return d.Zone
+		}
+	}
 	return ""
+}
+
+// TracksDevice reports whether events from deviceID should be ingested.
+// When no devices or cameras have been configured yet, all devices are accepted.
+func (ig Integration) TracksDevice(deviceID string) bool {
+	if len(ig.Devices) == 0 && len(ig.Cameras) == 0 {
+		return true
+	}
+	for _, d := range ig.Devices {
+		if d.ID == deviceID {
+			return true
+		}
+	}
+	for _, c := range ig.Cameras {
+		if c.ID == deviceID {
+			return true
+		}
+	}
+	return false
 }
 
 func (ig Integration) resolveAlias(label string) string {

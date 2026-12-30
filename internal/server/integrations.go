@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"log"
@@ -60,11 +61,17 @@ type integrationView struct {
 	Cameras                 []integration.Camera         `json:"cameras,omitempty"`
 	Aliases                 []integration.SourceAlias    `json:"aliases,omitempty"`
 	Discovery               *integration.DiscoveryStatus `json:"discovery,omitempty"`
+	Stream                  *integration.StreamStatus    `json:"stream,omitempty"`
 	CreatedAt               time.Time                    `json:"createdAt"`
 	UpdatedAt               time.Time                    `json:"updatedAt"`
 }
 
 func (s *Server) toIntegrationView(ig integration.Integration) integrationView {
+	_, streamSupported := s.streamWatcherFor(ig.Kind)
+	var streamStatus *integration.StreamStatus
+	if s.streams != nil {
+		streamStatus = s.streams.status(ig.ID, streamSupported)
+	}
 	return integrationView{
 		ID:                      ig.ID,
 		Name:                    ig.Name,
@@ -86,6 +93,7 @@ func (s *Server) toIntegrationView(ig integration.Integration) integrationView {
 		Cameras:                 ig.Cameras,
 		Aliases:                 ig.Aliases,
 		Discovery:               s.discovery.Status(ig.ID),
+		Stream:                  streamStatus,
 		CreatedAt:               ig.CreatedAt,
 		UpdatedAt:               ig.UpdatedAt,
 	}
@@ -253,6 +261,7 @@ func (s *Server) createIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	}); !ok {
 		return
 	}
+	s.reconcileStreams()
 	reply(w, http.StatusCreated, s.toIntegrationView(ig))
 }
 
@@ -345,6 +354,7 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		return
 	}
 	s.discovery.Reconcile(ig)
+	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
@@ -363,6 +373,7 @@ func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	}
 	s.discovery.Delete(id)
 	s.fusion.RetireSource(id)
+	s.reconcileStreams()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -563,6 +574,7 @@ func (s *Server) setIntegrationDevices(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	s.discovery.Reconcile(ig)
+	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
@@ -582,6 +594,7 @@ func (s *Server) setIntegrationCameras(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	s.discovery.Reconcile(ig)
+	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))
 }
 
@@ -716,15 +729,30 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now()
 	sigHeader := r.Header.Get("X-Attest-Signature")
-	tsHeader := r.Header.Get("X-Attest-Timestamp")
-	signedAt, macHex, err := integration.VerifyHMAC(secret, body, sigHeader, tsHeader, now)
-	if err != nil {
-		fail(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	if s.webhookReplays.RecordUntil(ig.ID+":"+macHex, signedAt.Add(integration.MaxSignatureSkew()), now) {
-		fail(w, http.StatusConflict, "duplicate webhook delivery")
-		return
+	if sigHeader != "" {
+		tsHeader := r.Header.Get("X-Attest-Timestamp")
+		signedAt, macHex, err := integration.VerifyHMAC(secret, body, sigHeader, tsHeader, now)
+		if err != nil {
+			fail(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if s.webhookReplays.RecordUntil(ig.ID+":"+macHex, signedAt.Add(integration.MaxSignatureSkew()), now) {
+			fail(w, http.StatusConflict, "duplicate webhook delivery")
+			return
+		}
+	} else {
+		// Static header auth for controllers like UniFi Protect Alarm Manager
+		// that support custom headers (never query parameters) instead of HMAC.
+		tok := strings.TrimSpace(r.Header.Get("X-Attest-Token"))
+		if tok == "" {
+			if bearer, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer "); ok {
+				tok = strings.TrimSpace(bearer)
+			}
+		}
+		if secret == "" || tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(secret)) != 1 {
+			fail(w, http.StatusUnauthorized, "missing or invalid webhook authentication")
+			return
+		}
 	}
 
 	var pe integration.ParsedEvent
@@ -748,12 +776,18 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusAccepted, map[string]any{"status": "ignored"})
 		return
 	}
+	if pe.SourceLabel != "" {
+		s.recordObservedAlias(ig.ID, pe.SourceLabel, pe.RawScore, now)
+	}
 	if ig.Mode != integration.ModeActive {
 		s.shadowLog.Record(integration.ShadowRecord{
 			IntegrationID: ig.ID,
 			ReceivedAt:    now,
 			CameraID:      pe.CameraID,
 			Zone:          pe.Zone,
+			EventKind:     pe.EventKind,
+			Modality:      pe.Modality,
+			Transport:     "webhook",
 			SourceLabel:   pe.SourceLabel,
 			IdentityID:    pe.IdentityID,
 			RawScore:      pe.RawScore,
