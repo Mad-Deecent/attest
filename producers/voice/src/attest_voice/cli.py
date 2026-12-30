@@ -135,12 +135,15 @@ def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
     svc = EnrollService(attest, models, store, model=EMBEDDING_MODEL,
                        min_seconds=cfg.min_enroll_seconds, cors_origin=cfg.cors_origin,
                        max_body=cfg.max_body_bytes, lock=lock)
+    stop_event = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop_event.set())
     sup = None
     if a.watch or cfg.streams or a.sync_from_attest or cfg.sync_streams:
         sup = _build_supervisor(cfg, models, store, attest=attest, lock=lock)
         sup.start(sync_from_attest=bool(a.sync_from_attest or cfg.sync_streams))
     try:
-        serve(svc, a.listen or cfg.listen)
+        serve(svc, a.listen or cfg.listen, stop_event=stop_event)
     finally:
         if sup is not None:
             sup.stop()

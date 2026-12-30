@@ -212,16 +212,19 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   expect(parsedIgs[0].mode).toBe('shadow');
   expect(parsedIgs[0].cameras.find((c) => c.id === 'cam-living').zone).toBe('great-room');
 
-  // Toggle Voice Bolt-on on Living Room camera and confirm auto-resolve placeholder and persistence across reload.
-  const livingStreamInput = page.locator('input[data-cam-stream="0"]');
+  // Toggle Voice Bolt-on on Living Room camera (locate by camera ID, not sorted index)
+  // and confirm auto-resolve placeholder and persistence across reload.
+  const livingRow = page.locator('.detail table.glue-table tbody tr', { hasText: 'cam-living' });
+  const livingStreamInput = livingRow.locator('input[data-cam-stream]');
+  const livingVoiceCheck = livingRow.locator('input[data-cam-voice]');
   await expect(livingStreamInput).toHaveAttribute('placeholder', 'auto (Protect RTSPS)');
-  await page.locator('input[data-cam-voice="0"]').check();
+  await livingVoiceCheck.check();
   await expect.poll(async () => {
     const igs = await page.evaluate(async () => (await fetch('/v1/integrations')).json());
     return Boolean(igs[0]?.cameras?.find((c) => c.id === 'cam-living')?.voiceBolton);
   }, { timeout: 5_000 }).toBe(true);
   await page.reload();
-  await expect(page.locator('input[data-cam-voice="0"]')).toBeChecked();
+  await expect(page.locator('.detail table.glue-table tbody tr', { hasText: 'cam-living' }).locator('input[data-cam-voice]')).toBeChecked();
   const igsAfterVoice = await page.evaluate(async () => (await fetch('/v1/integrations')).text());
   expect(igsAfterVoice).not.toContain('mock-med-secret');
   expect(igsAfterVoice).not.toContain('mock-high-secret');

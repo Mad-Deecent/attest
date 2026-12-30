@@ -93,9 +93,11 @@ type StreamResolver interface {
 }
 
 // ValidateAudioStreamURL validates an operator-supplied explicit audio stream
-// URL. Empty string is allowed (meaning auto-resolve or unconfigured). Only
-// rtsp:// and rtsps:// URLs without embedded credentials are accepted so secrets
-// cannot be stored in plaintext inside attest.json or leaked to browsers.
+// relay reference. Empty string is allowed (meaning auto-resolve via a
+// StreamResolver or unconfigured). Only non-secret rtsp:// relay URLs (no
+// credentials, query string, or fragment) are accepted so stream tokens are
+// never stored in attest.json or exposed to browsers. Direct rtsps:// streams
+// carrying vendor tokens are resolved dynamically by StreamResolver instead.
 func ValidateAudioStreamURL(raw string) error {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -108,14 +110,17 @@ func ValidateAudioStreamURL(raw string) error {
 	if err != nil {
 		return errors.New("audio stream URL is not a valid URL")
 	}
-	if u.Scheme != "rtsp" && u.Scheme != "rtsps" {
-		return errors.New("audio stream URL must use rtsp:// or rtsps://")
+	if u.Scheme != "rtsp" {
+		return errors.New("explicit audio stream URL must be a non-secret rtsp:// relay URL (use auto-resolve for rtsps://)")
 	}
 	if strings.TrimSpace(u.Hostname()) == "" {
 		return errors.New("audio stream URL must include a hostname")
 	}
 	if u.User != nil {
 		return errors.New("audio stream URL must not embed credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("audio stream URL must not include query parameters or fragments")
 	}
 	if strings.HasSuffix(u.Host, ":") {
 		return errors.New("audio stream URL port must be between 1 and 65535")

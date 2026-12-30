@@ -19,8 +19,10 @@ Silero VAD + ERes2Net speaker verification against live `voiceprints.json`
 without restart, posts calibrated `POST /v1/evidence` (`modality: "voice"`),
 and retires subjects on silence or shutdown. Pass `--sync-from-attest` (or set
 `"syncStreams": true`) to pull enabled `ModeActive` camera streams from
-`GET /v1/producers/voice/streams` automatically. Offline session processing
-(`run`) remains available for batch files and diarized transcripts.
+`GET /v1/producers/voice/streams` automatically. In the container image,
+mount your config JSON at `/etc/attest-voice/config.json` (the default `CMD`
+runs `-c /etc/attest-voice/config.json serve --watch`). Offline session
+processing (`run`) remains available for batch files and diarized transcripts.
 
 ## Stack
 

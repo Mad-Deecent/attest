@@ -296,7 +296,7 @@ function integrationDetail(ig) {
           <td><input class="inline-sel" data-cam-zone="${i}" value="${c.zone}"></td>
           <td>${c.faceRec ? html`<span class="pill ok">face</span>` : html`<span class="pill">no face</span>`}</td>
           <td><label class="glue-chk"><input type="checkbox" data-cam-voice="${i}" ${c.voiceBolton ? raw('checked') : ''}><span>${c.voiceBolton ? 'on' : 'off'}</span></label></td>
-          <td><input class="inline-sel mono-in" data-cam-stream="${i}" value="${c.audioStream || ''}" placeholder="${ig.streamResolveSupported ? 'auto (Protect RTSPS)' : 'rtsp://go2rtc:8554/...'}" aria-label="Audio stream URL for ${c.name || c.id}"></td>
+          <td><input class="inline-sel mono-in" data-cam-stream="${i}" value="${c.audioStream || ''}" placeholder="${ig.streamResolveSupported ? 'auto (Protect RTSPS)' : 'rtsp://go2rtc:8554/...'}" aria-label="Audio stream relay URL for ${c.name || c.id}"></td>
         </tr>`)}</tbody>
       </table>` : html`<p class="small dim">No cameras synced yet.</p>`}
       <form id="add-cam-form" class="mt-8">

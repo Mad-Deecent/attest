@@ -159,14 +159,17 @@ func TestVoiceStreamsAuthAndShadowModeAndCache(t *testing.T) {
 	for _, bad := range []string{
 		"file:///etc/passwd",
 		"http://example.com/stream",
+		"rtsps://cam.local:7441/secret-token",
 		"rtsp://user:pass@go2rtc:8554/cam",
+		"rtsp://go2rtc:8554/cam?token=secret",
+		"rtsp://go2rtc:8554/cam#frag",
 		"rtsp://go2rtc:8554/cam with spaces",
 	} {
 		if err := integration.ValidateAudioStreamURL(bad); err == nil {
 			t.Fatalf("expected ValidateAudioStreamURL to reject %q", bad)
 		}
 	}
-	for _, good := range []string{"", "rtsp://go2rtc:8554/kitchen", "rtsps://cam.local:7441/abc"} {
+	for _, good := range []string{"", "rtsp://go2rtc:8554/kitchen", "rtsp://192.0.2.10:8554/living-room"} {
 		if err := integration.ValidateAudioStreamURL(good); err != nil {
 			t.Fatalf("expected ValidateAudioStreamURL to accept %q: %v", good, err)
 		}

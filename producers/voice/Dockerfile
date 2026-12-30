@@ -15,5 +15,7 @@ RUN uv sync --frozen --no-dev \
 ENV HOME=/tmp
 USER 65532:65532
 
+# Mount config JSON at /etc/attest-voice/config.json (see attest-voice.example.json)
+# or override CMD with ["-c", "/path/to/config.json", ...].
 ENTRYPOINT ["/app/.venv/bin/attest-voice"]
-CMD ["serve", "--watch"]
+CMD ["-c", "/etc/attest-voice/config.json", "serve", "--watch"]

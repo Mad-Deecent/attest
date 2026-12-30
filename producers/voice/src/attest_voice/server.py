@@ -253,8 +253,16 @@ def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(svc: EnrollService, listen: str) -> None:
+def serve(svc: EnrollService, listen: str, stop_event: threading.Event | None = None) -> None:
     host, _, port = listen.rpartition(":")
     httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_handler(svc))
     log.info("enroll endpoint on http://%s:%s/enroll", host or "127.0.0.1", port)
-    httpd.serve_forever()
+    if stop_event is not None:
+        def _watch_stop() -> None:
+            stop_event.wait()
+            httpd.shutdown()
+        threading.Thread(target=_watch_stop, name="enroll-shutdown", daemon=True).start()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()

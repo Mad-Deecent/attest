@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import socket
 import threading
 import time
 import urllib.request
 import wave
 from http.server import ThreadingHTTPServer
+
+import av
 
 import numpy as np
 import pytest
@@ -143,7 +146,7 @@ def test_stream_supervisor_sync_reconcile_and_stop(tmp_path):
         )
         sup.start(sync_from_attest=True)
         assert got_chunks.wait(2.0)
-        assert sup.active_camera_ids() == ["cam-a"]
+        assert sup.active_camera_ids() == ["protect/cam-a"]
 
         # Removing cam-a from attest and syncing retires it cleanly.
         fake.streams.clear()
@@ -153,11 +156,149 @@ def test_stream_supervisor_sync_reconcile_and_stop(tmp_path):
 
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            if any(p == "/v1/retirements" and b["subject"] == "voice/cam-a/1" for p, b, _ in fake.requests):
+            if any(p == "/v1/retirements" and b["subject"] == "voice/protect/cam-a/1/1" for p, b, _ in fake.requests):
                 break
             time.sleep(0.02)
-        assert any(p == "/v1/retirements" and b["subject"] == "voice/cam-a/1" for p, b, _ in fake.requests)
+        assert any(p == "/v1/retirements" and b["subject"] == "voice/protect/cam-a/1/1" for p, b, _ in fake.requests)
     finally:
+        fake.close()
+
+
+def test_stream_supervisor_namespaces_integrations_and_serializes_replacement(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        events: list[dict] = []
+        order: list[str] = []
+        gate = threading.Event()
+
+        def source(target: StreamTarget, stop_event: threading.Event):
+            order.append(f"start:{target.worker_key}:{target.zone}")
+            yield tone(0.6, 0.2)
+            if target.zone == "old-zone":
+                gate.set()
+            stop_event.wait(5.0)
+            order.append(f"stop:{target.worker_key}:{target.zone}")
+
+        sup = StreamSupervisor(
+            CAL, store, FakeEngine(),
+            attest=Attest(fake.url, StaticToken("producer-token")),
+            min_emit_seconds=0.5, emit_interval_seconds=0.5,
+            chunk_source=source, emit=events.append,
+        )
+        t1 = StreamTarget("cam-1", "old-zone", "rtsp://example.invalid/1", integration_id="int-a")
+        t2 = StreamTarget("cam-1", "other", "rtsp://example.invalid/2", integration_id="int-b")
+        sup.reconcile([t1, t2])
+        assert gate.wait(2.0)
+        assert sup.active_camera_ids() == ["int-a/cam-1", "int-b/cam-1"]
+
+        # Replacing int-a/cam-1 must stop+retire generation 1 BEFORE starting generation 2.
+        t1_new = StreamTarget("cam-1", "new-zone", "rtsp://example.invalid/1b", integration_id="int-a")
+        sup.reconcile([t1_new, t2])
+        time.sleep(0.1)
+        sup.stop()
+
+        assert order.index("stop:int-a/cam-1:old-zone") < order.index("start:int-a/cam-1:new-zone")
+        retired = [b["subject"] for p, b, _ in fake.requests if p == "/v1/retirements"]
+        assert "voice/int-a/cam-1/1/1" in retired
+        assert "voice/int-b/cam-1/2/1" in retired
+        assert "voice/int-a/cam-1/3/1" in retired
+    finally:
+        fake.close()
+
+
+def test_stream_supervisor_retires_on_disconnect_before_reconnect(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        attempts = 0
+        done = threading.Event()
+
+        def flaky_source(target: StreamTarget, stop_event: threading.Event):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                yield tone(0.6, 0.2)
+                return  # EOF/disconnect mid-utterance
+            yield tone(0.6, -0.2)
+            done.set()
+            stop_event.wait(5.0)
+
+        sup = StreamSupervisor(
+            CAL, store, FakeEngine(),
+            attest=Attest(fake.url, StaticToken("producer-token")),
+            min_emit_seconds=0.5, emit_interval_seconds=0.5,
+            chunk_source=flaky_source, initial_backoff=0.05,
+        )
+        sup.reconcile([StreamTarget("cam-1", "kitchen", "rtsp://example.invalid/1", integration_id="int-a")])
+        assert done.wait(2.0)
+        sup.stop()
+
+        retired = [b["subject"] for p, b, _ in fake.requests if p == "/v1/retirements"]
+        # First connection retired /1/1 BEFORE second connection emitted /1/2.
+        assert retired == ["voice/int-a/cam-1/1/1", "voice/int-a/cam-1/1/2"]
+    finally:
+        fake.close()
+
+
+def test_iter_audio_chunks_times_out_on_stalled_rtsp_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    accepted = []
+
+    def accept_and_stall() -> None:
+        try:
+            conn, _ = srv.accept()
+            accepted.append(conn)
+            time.sleep(3.0)
+        except OSError:
+            pass
+
+    th = threading.Thread(target=accept_and_stall, daemon=True)
+    th.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises((av.FFmpegError, OSError, TimeoutError, ValueError)):
+            list(iter_audio_chunks(f"rtsp://127.0.0.1:{port}/stalled", open_timeout=0.5, read_timeout=0.5))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"RTSP open hung for {elapsed:.2f}s"
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()
+
+
+def test_server_healthz_and_stop_event(tmp_path):
+    from attest_voice.server import serve
+
+    fake = FakeAttest()
+    svc = EnrollService(Attest(fake.url, StaticToken("producer-token")), FakeEngine(), Store(tmp_path),
+                        model="fake", min_seconds=1.0)
+    # Grab a free port then release for serve().
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    stop = threading.Event()
+    th = threading.Thread(target=serve, args=(svc, f"127.0.0.1:{port}"), kwargs={"stop_event": stop}, daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as r:
+                    assert r.status == 204
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        stop.set()
+        th.join(timeout=2.0)
+        assert not th.is_alive()
+    finally:
+        stop.set()
         fake.close()
 
 
@@ -175,19 +316,3 @@ def test_config_loads_live_stream_fields(tmp_path):
     assert len(cfg.streams) == 1
     assert cfg.streams[0].camera_id == "cam-1"
     assert cfg.streams[0].allow_self_signed_tls is True
-
-
-def test_server_healthz(tmp_path):
-    fake = FakeAttest()
-    svc = EnrollService(Attest(fake.url, StaticToken("producer-token")), FakeEngine(), Store(tmp_path),
-                        model="fake", min_seconds=1.0)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
-    port = httpd.server_address[1]
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t.start()
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as r:
-            assert r.status == 204
-    finally:
-        httpd.shutdown()
-        fake.close()

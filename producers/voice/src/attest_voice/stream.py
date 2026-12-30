@@ -45,8 +45,12 @@ class StreamTarget:
     allow_self_signed_tls: bool = False
     integration_id: str = ""
 
-    def fingerprint(self) -> tuple[str, str, str, bool]:
-        return (self.camera_id, self.zone, self.url, self.allow_self_signed_tls)
+    @property
+    def worker_key(self) -> str:
+        return f"{self.integration_id}/{self.camera_id}" if self.integration_id else self.camera_id
+
+    def fingerprint(self) -> tuple[str, str, str, str, bool]:
+        return (self.integration_id, self.camera_id, self.zone, self.url, self.allow_self_signed_tls)
 
 
 def redact_url(url: str) -> str:
@@ -67,6 +71,8 @@ def iter_audio_chunks(
     *,
     chunk_seconds: float = 0.5,
     allow_self_signed_tls: bool = False,
+    open_timeout: float = 10.0,
+    read_timeout: float = 10.0,
     stop_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
     """Decode an audio stream or file into fixed-length 16 kHz mono float32 chunks."""
@@ -76,15 +82,21 @@ def iter_audio_chunks(
 
     scheme = urllib.parse.urlsplit(url).scheme.lower()
     options: dict[str, str] = {}
+    av_timeout: tuple[float, float] | None = None
     if scheme in ("rtsp", "rtsps"):
         options["rtsp_transport"] = "tcp"
-        options["stimeout"] = "10000000"
-        options["rw_timeout"] = "10000000"
+        options["stimeout"] = str(int(open_timeout * 1_000_000))
+        options["rw_timeout"] = str(int(read_timeout * 1_000_000))
         if scheme == "rtsps" and allow_self_signed_tls:
             options["tls_verify"] = "0"
+        # PyAV's explicit timeout=(open, read) interrupts stalled RTSP handshakes and reads.
+        av_timeout = (open_timeout, read_timeout)
 
     buf = np.zeros(0, dtype=np.float32)
-    with av.open(url, options=options) as container:
+    open_kwargs: dict[str, Any] = {"options": options}
+    if av_timeout is not None:
+        open_kwargs["timeout"] = av_timeout
+    with av.open(url, **open_kwargs) as container:
         stream = next((s for s in container.streams if s.type == "audio"), None)
         if stream is None:
             raise ValueError("no audio stream")
@@ -134,6 +146,7 @@ class LiveVoiceTracker:
         min_emit_seconds: float = 0.8,
         max_utterance_seconds: float = 60.0,
         integration_id: str = "",
+        generation: int = 0,
     ):
         self.camera_id = camera_id
         self.zone = zone
@@ -149,6 +162,7 @@ class LiveVoiceTracker:
         self.min_emit_seconds = min_emit_seconds
         self.max_utterance_seconds = max_utterance_seconds
         self.integration_id = integration_id
+        self.generation = generation
 
         self._utterance_id = 1
         self._acc: Accumulator | None = None
@@ -158,7 +172,10 @@ class LiveVoiceTracker:
 
     @property
     def current_subject(self) -> str:
-        return f"voice/{self.camera_id}/{self._utterance_id}"
+        scope = f"{self.integration_id}/{self.camera_id}" if self.integration_id else self.camera_id
+        if self.generation > 0:
+            return f"voice/{scope}/{self.generation}/{self._utterance_id}"
+        return f"voice/{scope}/{self._utterance_id}"
 
     def _guard(self) -> Any:
         return self.model_lock if self.model_lock is not None else nullcontext()
@@ -314,7 +331,9 @@ class StreamSupervisor:
         self.max_backoff = max_backoff
         self.chunk_source = chunk_source or _default_chunk_source
 
+        self._reconcile_lock = threading.Lock()
         self._mu = threading.Lock()
+        self._next_gen = 0
         self._workers: dict[str, _Worker] = {}
         self._stop_event = threading.Event()
         self._sync_thread: threading.Thread | None = None
@@ -324,28 +343,40 @@ class StreamSupervisor:
             return sorted(self._workers.keys())
 
     def reconcile(self, targets: list[StreamTarget]) -> None:
-        desired: dict[str, StreamTarget] = {t.camera_id: t for t in targets}
-        to_join: list[_Worker] = []
-        with self._mu:
-            if self._stop_event.is_set():
-                return
-            for cam_id, w in list(self._workers.items()):
-                nxt = desired.get(cam_id)
-                if nxt is None or nxt.fingerprint() != w.target.fingerprint():
-                    w.stop_event.set()
-                    to_join.append(w)
-                    del self._workers[cam_id]
-            for cam_id, t in desired.items():
-                if cam_id in self._workers:
-                    continue
-                ev = threading.Event()
-                th = threading.Thread(target=self._run_worker, args=(t, ev), name=f"voice-{cam_id}", daemon=True)
-                self._workers[cam_id] = _Worker(t, ev, th)
-                th.start()
-        for w in to_join:
-            w.thread.join(timeout=2.0)
+        desired: dict[str, StreamTarget] = {t.worker_key: t for t in targets}
+        with self._reconcile_lock:
+            to_join: list[_Worker] = []
+            with self._mu:
+                if self._stop_event.is_set():
+                    return
+                for wk, w in list(self._workers.items()):
+                    nxt = desired.get(wk)
+                    if nxt is None or nxt.fingerprint() != w.target.fingerprint():
+                        w.stop_event.set()
+                        to_join.append(w)
+                        del self._workers[wk]
+            # Wait for stopped/replaced workers to exit and retire before starting replacements.
+            for w in to_join:
+                w.thread.join(timeout=5.0)
+            with self._mu:
+                if self._stop_event.is_set():
+                    return
+                for wk, t in desired.items():
+                    if wk in self._workers:
+                        continue
+                    self._next_gen += 1
+                    gen = self._next_gen
+                    ev = threading.Event()
+                    th = threading.Thread(
+                        target=self._run_worker,
+                        args=(t, gen, ev),
+                        name=f"voice-{wk}",
+                        daemon=True,
+                    )
+                    self._workers[wk] = _Worker(t, ev, th)
+                    th.start()
 
-    def _run_worker(self, target: StreamTarget, stop_event: threading.Event) -> None:
+    def _run_worker(self, target: StreamTarget, gen: int, stop_event: threading.Event) -> None:
         safe_url = redact_url(target.url)
         backoff = self.initial_backoff
         tracker = LiveVoiceTracker(
@@ -363,8 +394,9 @@ class StreamSupervisor:
             min_emit_seconds=self.min_emit_seconds,
             max_utterance_seconds=self.max_utterance_seconds,
             integration_id=target.integration_id,
+            generation=gen,
         )
-        log.info("stream started for camera %s (zone=%s, %s)", target.camera_id, target.zone, safe_url)
+        log.info("stream started for %s (zone=%s, gen=%d, %s)", target.worker_key, target.zone, gen, safe_url)
         try:
             while not stop_event.is_set() and not self._stop_event.is_set():
                 started = time.monotonic()
@@ -375,7 +407,10 @@ class StreamSupervisor:
                         tracker.process_chunk(chunk)
                 except Exception as e:
                     if not stop_event.is_set() and not self._stop_event.is_set():
-                        log.warning("stream error for camera %s (%s): %s", target.camera_id, safe_url, type(e).__name__)
+                        log.warning("stream error for %s (%s): %s", target.worker_key, safe_url, type(e).__name__)
+                finally:
+                    # Never carry an unretired accumulator across reconnects or EOF.
+                    tracker.close()
                 if stop_event.is_set() or self._stop_event.is_set():
                     break
                 if time.monotonic() - started >= 10.0:
@@ -384,7 +419,7 @@ class StreamSupervisor:
                 backoff = min(self.max_backoff, backoff * 2.0)
         finally:
             tracker.close()
-            log.info("stream stopped for camera %s", target.camera_id)
+            log.info("stream stopped for %s (gen=%d)", target.worker_key, gen)
 
     def sync_once(self) -> None:
         merged: dict[str, StreamTarget] = {}
@@ -397,19 +432,20 @@ class StreamSupervisor:
                     url = str(row.get("url") or "").strip()
                     if not cam_id or not zone or not url:
                         continue
-                    merged[cam_id] = StreamTarget(
+                    t = StreamTarget(
                         camera_id=cam_id,
                         zone=zone,
                         url=url,
                         allow_self_signed_tls=bool(row.get("allowSelfSignedTls", False)),
                         integration_id=str(row.get("integrationId") or ""),
                     )
+                    merged[t.worker_key] = t
             except (OSError, AttestError, ValueError) as e:
                 log.warning("voice stream sync failed: %s", e)
                 return
-        # Static streams always take precedence over dynamic ones for the same camera_id.
+        # Static streams take precedence over dynamic ones for the same worker_key.
         for s in self.static_streams:
-            merged[s.camera_id] = s
+            merged[s.worker_key] = s
         self.reconcile(list(merged.values()))
 
     def start(self, *, sync_from_attest: bool = False) -> None:
