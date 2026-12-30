@@ -70,6 +70,14 @@ func (t *directoryTracker) generation() uint64 {
 	return t.gen
 }
 
+// bumpGeneration invalidates any in-flight snapshot fetched before a write
+// without blanking the currently cached snapshot while a refresh runs.
+func (t *directoryTracker) bumpGeneration() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gen++
+}
+
 func (t *directoryTracker) recordSuccess(gen uint64, snap provider.DirectorySnapshot, newGroups []provider.DirectoryGroup) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -348,7 +356,9 @@ func (s *Server) SyncDirectoryOnce(ctx context.Context) (dirSyncStats, error) {
 	var stats dirSyncStats
 	stats.CheckedAt = snap.CheckedAt
 	dirty := false
+	seenSub := map[string]bool{}
 	for _, u := range snap.Users {
+		seenSub[u.ID] = true
 		kept := cur.filterPolicyRoles(u.Groups)
 		prevIdent, alreadyLinked := existingBySub[u.ID]
 		shouldLink := alreadyLinked || syncAll || len(kept) > 0 || (mode == "readonly" && hasImportedRole(u.Groups))
@@ -371,6 +381,20 @@ func (s *Server) SyncDirectoryOnce(ctx context.Context) (dirSyncStats, error) {
 		slices.Sort(prevRoles)
 		if !slices.Equal(prevRoles, kept) {
 			if setErr := s.rbac.SetRoles(ident.ID, kept); setErr != nil {
+				return stats, setErr
+			}
+			stats.RolesUpdated++
+			dirty = true
+		}
+	}
+	// Reconcile removed memberships: already-linked subjects absent from the
+	// authoritative snapshot lose previously synced RBAC roles.
+	for sub, prevIdent := range existingBySub {
+		if seenSub[sub] {
+			continue
+		}
+		if len(s.rbac.Roles(prevIdent.ID)) > 0 {
+			if setErr := s.rbac.SetRoles(prevIdent.ID, nil); setErr != nil {
 				return stats, setErr
 			}
 			stats.RolesUpdated++
@@ -1075,6 +1099,9 @@ func (s *Server) createDirectoryUser(w http.ResponseWriter, r *http.Request, _ P
 		Groups:    cleanGroups,
 	})
 	cancel()
+	if err == nil {
+		s.dirTracker.bumpGeneration()
+	}
 	s.settingsMu.Unlock()
 	if err != nil {
 		s.writeKratosErr(w, err)
@@ -1129,9 +1156,12 @@ func (s *Server) updateDirectoryUser(w http.ResponseWriter, r *http.Request, _ P
 		LastName:  body.LastName,
 		Disabled:  body.Disabled,
 	})
-	if err == nil && body.Disabled != nil && *body.Disabled {
-		_ = kd.RevokeSessions(ctx, id)
-		s.console.endBySubject(id)
+	if err == nil {
+		if body.Disabled != nil && *body.Disabled {
+			_ = kd.RevokeSessions(ctx, id)
+			s.console.endBySubject(id)
+		}
+		s.dirTracker.bumpGeneration()
 	}
 	s.settingsMu.Unlock()
 	if err != nil {
@@ -1194,6 +1224,12 @@ func (s *Server) setDirectoryUserGroups(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	updated, err := kd.SetUserGroups(ctx, id, clean)
+	if err == nil {
+		if !slices.Contains(clean, adminRole) {
+			s.console.endBySubject(id)
+		}
+		s.dirTracker.bumpGeneration()
+	}
 	s.settingsMu.Unlock()
 	if err != nil {
 		s.writeKratosErr(w, err)
@@ -1249,6 +1285,12 @@ func (s *Server) revokeDirectoryUserSessions(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	err := kd.RevokeSessions(ctx, id)
+	if err != nil && strings.Contains(err.Error(), "status 404") {
+		if _, gErr := kd.Admin.GetIdentity(ctx, id); gErr == nil {
+			// Ory Kratos v26 returns 404 when an existing identity has zero active sessions.
+			err = nil
+		}
+	}
 	if err == nil {
 		s.console.endBySubject(id)
 	}
@@ -1289,6 +1331,7 @@ func (s *Server) deleteDirectoryUser(w http.ResponseWriter, r *http.Request, _ P
 		s.writeKratosErr(w, err)
 		return
 	}
+	s.dirTracker.bumpGeneration()
 	s.console.endBySubject(id)
 	issuer := l.oidc.cfg.Issuer
 	localChanged := false
@@ -1361,9 +1404,13 @@ func (s *Server) createDirectoryGroup(w http.ResponseWriter, r *http.Request, _ 
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	anyMemberChanged := false
 	for _, mid := range dedupeStrings(body.MemberIDs) {
 		ki, gErr := kd.Admin.GetIdentity(ctx, mid)
 		if gErr != nil {
+			if anyMemberChanged {
+				s.dirTracker.bumpGeneration()
+			}
 			s.settingsMu.Unlock()
 			s.writeKratosErr(w, gErr)
 			return
@@ -1371,12 +1418,17 @@ func (s *Server) createDirectoryGroup(w http.ResponseWriter, r *http.Request, _ 
 		if !slices.Contains(ki.Groups, name) {
 			nextGroups := append(slices.Clone(ki.Groups), name)
 			if _, sErr := kd.SetUserGroups(ctx, mid, nextGroups); sErr != nil {
+				if anyMemberChanged {
+					s.dirTracker.bumpGeneration()
+				}
 				s.settingsMu.Unlock()
 				s.writeKratosErr(w, sErr)
 				return
 			}
+			anyMemberChanged = true
 		}
 	}
+	s.dirTracker.bumpGeneration()
 	s.settingsMu.Unlock()
 	s.refreshAfterWrite(r.Context())
 	reply(w, http.StatusCreated, map[string]any{"name": name, "directory": s.buildDirectoryView(s.cur())})
@@ -1424,26 +1476,71 @@ func (s *Server) setDirectoryGroupMembers(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+
+	// Two-phase update: apply additions first so a failed replacement write can
+	// never leave the directory without an active administrator.
+	var toAdd, toRemove []provider.KratosIdentity
+	existingActiveKept := 0
 	for _, ki := range list {
 		has := slices.Contains(ki.Groups, name)
 		should := want[ki.ID]
-		if has == should {
-			continue
+		if has && should && !ki.Disabled {
+			existingActiveKept++
 		}
+		if !has && should {
+			toAdd = append(toAdd, ki)
+		} else if has && !should {
+			toRemove = append(toRemove, ki)
+		}
+	}
+
+	anyChanged := false
+	addedActive := 0
+	for _, ki := range toAdd {
+		nextGroups := append(slices.Clone(ki.Groups), name)
+		if _, sErr := kd.SetUserGroups(ctx, ki.ID, nextGroups); sErr != nil {
+			if anyChanged {
+				s.dirTracker.bumpGeneration()
+			}
+			s.settingsMu.Unlock()
+			s.writeKratosErr(w, sErr)
+			return
+		}
+		anyChanged = true
+		if !ki.Disabled {
+			addedActive++
+		}
+	}
+	if name == adminRole && existingActiveKept+addedActive == 0 {
+		if anyChanged {
+			s.dirTracker.bumpGeneration()
+		}
+		s.settingsMu.Unlock()
+		fail(w, http.StatusConflict, fmt.Sprintf("%s must keep at least one active administrator", adminRole))
+		return
+	}
+	for _, ki := range toRemove {
 		var nextGroups []string
 		for _, g := range ki.Groups {
 			if g != name {
 				nextGroups = append(nextGroups, g)
 			}
 		}
-		if should {
-			nextGroups = append(nextGroups, name)
-		}
 		if _, sErr := kd.SetUserGroups(ctx, ki.ID, nextGroups); sErr != nil {
+			if anyChanged {
+				s.dirTracker.bumpGeneration()
+			}
 			s.settingsMu.Unlock()
 			s.writeKratosErr(w, sErr)
 			return
 		}
+		anyChanged = true
+		if name == adminRole {
+			s.console.endBySubject(ki.ID)
+		}
+	}
+	if anyChanged {
+		s.dirTracker.bumpGeneration()
 	}
 	s.settingsMu.Unlock()
 	s.refreshAfterWrite(r.Context())
@@ -1475,6 +1572,7 @@ func (s *Server) deleteDirectoryGroup(w http.ResponseWriter, r *http.Request, _ 
 		s.writeKratosErr(w, err)
 		return
 	}
+	anyUserChanged := false
 	for _, ki := range list {
 		if !slices.Contains(ki.Groups, name) {
 			continue
@@ -1486,10 +1584,14 @@ func (s *Server) deleteDirectoryGroup(w http.ResponseWriter, r *http.Request, _ 
 			}
 		}
 		if _, sErr := kd.SetUserGroups(ctx, ki.ID, nextGroups); sErr != nil {
+			if anyUserChanged {
+				s.dirTracker.bumpGeneration()
+			}
 			s.settingsMu.Unlock()
 			s.writeKratosErr(w, sErr)
 			return
 		}
+		anyUserChanged = true
 	}
 	_, ok = s.updateLocked(w, func(st *Settings) error {
 		if st.Directory != nil {
@@ -1500,6 +1602,9 @@ func (s *Server) deleteDirectoryGroup(w http.ResponseWriter, r *http.Request, _ 
 		}
 		return nil
 	}, true)
+	if ok || anyUserChanged {
+		s.dirTracker.bumpGeneration()
+	}
 	s.settingsMu.Unlock()
 	if !ok {
 		return

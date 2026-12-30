@@ -284,7 +284,7 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   await page.locator('#grant-form').getByRole('button', { name: 'Grant access' }).click();
   await expect(page.locator('.detail', { hasText: 'assistant-agent' })).toBeVisible();
   await page.locator('.detail').getByRole('button', { name: 'Revoke', exact: true }).click();
-  await expect(page.getByText('Grant revoked.')).toBeVisible();
+  await expect(page.locator('#main').getByText('Grant revoked.', { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'Reset password' }).click();
   const pwDlg = page.getByRole('dialog', { name: 'Reset password' });
@@ -294,7 +294,7 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   await expect(pwDlg).toBeHidden();
 
   await page.getByRole('button', { name: 'Revoke sessions' }).click();
-  await expect(page.getByText('Sessions revoked.')).toBeVisible();
+  await expect(page.locator('#main').getByText('Sessions revoked.', { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'Delete user' }).click();
   const delDlg = page.getByRole('dialog', { name: 'Delete user' });

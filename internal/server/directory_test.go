@@ -396,3 +396,281 @@ func TestBYOKeycloakReadOnlyEncryptionBindingAndAutoDiscovery(t *testing.T) {
 		t.Fatalf("expected dirTracker reset after provider change")
 	}
 }
+
+func TestDirectoryBulkReplacementSafetyDemotionAndStaleSync(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		failPutFor     = map[string]bool{}
+		listStarted    = make(chan struct{}, 4)
+		releaseList    = make(chan struct{})
+		blockNextList  bool
+		items          = map[string]map[string]any{}
+	)
+	items["adm-a"] = map[string]any{
+		"id":              "adm-a",
+		"schema_id":       "default",
+		"state":           "active",
+		"traits":          map[string]any{"email": "a@example.com", "name": map[string]any{"first": "Admin", "last": "A"}},
+		"metadata_public": map[string]any{"groups": []any{"attest-admin"}},
+	}
+	items["usr-b"] = map[string]any{
+		"id":              "usr-b",
+		"schema_id":       "default",
+		"state":           "active",
+		"traits":          map[string]any{"email": "b@example.com", "name": map[string]any{"first": "User", "last": "B"}},
+		"metadata_public": map[string]any{"groups": []any{}},
+	}
+	items["adm-c"] = map[string]any{
+		"id":              "adm-c",
+		"schema_id":       "default",
+		"state":           "active",
+		"traits":          map[string]any{"email": "c@example.com", "name": map[string]any{"first": "Admin", "last": "C"}},
+		"metadata_public": map[string]any{"groups": []any{"attest-admin"}},
+	}
+
+	kratos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		shouldBlock := false
+		if r.Method == http.MethodGet && r.URL.Path == "/admin/identities" && blockNextList {
+			blockNextList = false
+			shouldBlock = true
+		}
+		mu.Unlock()
+		if shouldBlock {
+			listStarted <- struct{}{}
+			<-releaseList
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/identities":
+			// Fixed order so adm-a appears before usr-b, proving additions run first.
+			var out []map[string]any
+			for _, id := range []string{"adm-a", "usr-b", "adm-c"} {
+				if rec, ok := items[id]; ok {
+					out = append(out, rec)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/identities/"):
+			id := strings.TrimPrefix(r.URL.Path, "/admin/identities/")
+			rec, ok := items[id]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rec)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/identities/"):
+			id := strings.TrimPrefix(r.URL.Path, "/admin/identities/")
+			if failPutFor[id] {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			body["id"] = id
+			items[id] = body
+			_ = json.NewEncoder(w).Encode(body)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/sessions"):
+			// Emulate Kratos v26 returning 404 when no sessions exist.
+			http.NotFound(w, r)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/admin/identities/"):
+			id := strings.TrimPrefix(r.URL.Path, "/admin/identities/")
+			delete(items, id)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer kratos.Close()
+
+	now := time.Date(2026, 12, 30, 7, 30, 0, 0, time.UTC)
+	srv, err := New(Config{
+		Data:       filepath.Join(t.TempDir(), "attest.json"),
+		Tokens:     map[string]Principal{"adm": {Kind: KindAdmin, ID: "admin-cli"}},
+		BundledOry: &BundledOryConfig{HydraPublicURL: "https://hydra.example.com", HydraAdminURL: "http://127.0.0.1:4445", KratosAdminURL: kratos.URL},
+		PublicURL:  "https://attest.example.com",
+		OIDC:       &OIDCConfig{Issuer: "https://hydra.example.com", ClientID: "attest-enroll", KratosAdminURL: kratos.URL},
+		Policy:     decision.Policy{Roles: map[string][]string{"resident": {"lights.on"}}, Permissions: map[string]string{"lights.on": "presumed"}},
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.settingsMu.Lock()
+	srv.updateLocked(httptest.NewRecorder(), func(st *Settings) error { st.Provider = "ory"; return nil }, false)
+	srv.settingsMu.Unlock()
+	h := srv.Handler()
+
+	call := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer adm")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Bulk replacement failure safety: remove adm-c first, then try replacing sole admin adm-a with usr-b when usr-b PUT fails.
+	if r := call(http.MethodPut, "/v1/directory/users/adm-c/groups", map[string]any{"groups": []string{}}); r.Code != http.StatusOK {
+		t.Fatalf("demote adm-c: %d %s", r.Code, r.Body.String())
+	}
+	mu.Lock()
+	failPutFor["usr-b"] = true
+	mu.Unlock()
+	if r := call(http.MethodPut, "/v1/directory/groups/attest-admin/members", map[string]any{"memberIds": []string{"usr-b"}}); r.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when replacement PUT fails, got %d %s", r.Code, r.Body.String())
+	}
+	mu.Lock()
+	admGroups := items["adm-a"]["metadata_public"].(map[string]any)["groups"].([]any)
+	delete(failPutFor, "usr-b")
+	mu.Unlock()
+	if len(admGroups) != 1 || admGroups[0] != "attest-admin" {
+		t.Fatalf("sole admin adm-a MUST keep attest-admin after failed replacement, got %v", admGroups)
+	}
+
+	// 2. Demoted admin session invalidation on BOTH setDirectoryUserGroups and setDirectoryGroupMembers (including partial failure!).
+	sessID1, _ := srv.console.start("adm-c", "Admin C", now)
+	// Give adm-c admin role back via group members, then demote via setDirectoryUserGroups.
+	if r := call(http.MethodPut, "/v1/directory/groups/attest-admin/members", map[string]any{"memberIds": []string{"adm-a", "adm-c"}}); r.Code != http.StatusOK {
+		t.Fatalf("re-promote adm-c: %d %s", r.Code, r.Body.String())
+	}
+	if r := call(http.MethodPut, "/v1/directory/users/adm-c/groups", map[string]any{"groups": []string{}}); r.Code != http.StatusOK {
+		t.Fatalf("demote adm-c via user groups: %d %s", r.Code, r.Body.String())
+	}
+	if _, ok := srv.console.use(sessID1, now); ok {
+		t.Fatalf("expected console session invalidated when demoted via PUT /v1/directory/users/{id}/groups")
+	}
+
+	// Re-promote adm-c, then bulk-remove adm-a and adm-c while keeping usr-b, failing PUT on adm-c (second removal).
+	if r := call(http.MethodPut, "/v1/directory/groups/attest-admin/members", map[string]any{"memberIds": []string{"adm-a", "adm-c", "usr-b"}}); r.Code != http.StatusOK {
+		t.Fatalf("promote adm-c + usr-b: %d %s", r.Code, r.Body.String())
+	}
+	sessA, _ := srv.console.start("adm-a", "Admin A", now)
+	mu.Lock()
+	failPutFor["adm-c"] = true
+	mu.Unlock()
+	if r := call(http.MethodPut, "/v1/directory/groups/attest-admin/members", map[string]any{"memberIds": []string{"usr-b"}}); r.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on partial bulk removal failure, got %d %s", r.Code, r.Body.String())
+	}
+	if _, ok := srv.console.use(sessA, now); ok {
+		t.Fatalf("expected console session for adm-a invalidated immediately even on partial bulk removal failure")
+	}
+	mu.Lock()
+	delete(failPutFor, "adm-c")
+	mu.Unlock()
+
+	// 3. Revoke sessions returns 200 OK when Kratos returns 404 for an existing user with no sessions.
+	if r := call(http.MethodPost, "/v1/directory/users/adm-c/revoke-sessions", nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 on revoke-sessions with zero active Kratos sessions, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. Deterministic stale sync vs delete race: blocked snapshot must NOT resurrect deleted user.
+	if _, err := srv.SyncDirectoryOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	mu.Lock()
+	blockNextList = true
+	mu.Unlock()
+	syncDone := make(chan error, 1)
+	go func() {
+		_, sErr := srv.SyncDirectoryOnce(context.Background())
+		syncDone <- sErr
+	}()
+	<-listStarted
+	// Delete adm-c while SyncDirectoryOnce is blocked mid-flight.
+	if r := call(http.MethodDelete, "/v1/directory/users/adm-c", nil); r.Code != http.StatusOK {
+		t.Fatalf("delete adm-c during blocked sync: %d %s", r.Code, r.Body.String())
+	}
+	close(releaseList)
+	if sErr := <-syncDone; sErr == nil {
+		t.Fatalf("expected stale SyncDirectoryOnce to fail after concurrent delete")
+	}
+	for _, ident := range srv.registry.List() {
+		if ident.Provider != nil && ident.Provider.Subject == "adm-c" {
+			t.Fatalf("stale sync resurrected deleted identity adm-c!")
+		}
+	}
+}
+
+func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		inResident = true
+	)
+	kc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		case r.URL.Path == "/admin/realms/home/roles":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "attest-admin"}, {"name": "resident"}})
+		case r.URL.Path == "/admin/realms/home/groups":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/roles/attest-admin/users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/roles/resident/users":
+			if inResident {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "u-maya", "email": "maya@example.com", "enabled": true}})
+			} else {
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer kc.Close()
+
+	keyHex := "4242424242424242424242424242424242424242424242424242424242424242"
+	srv, err := New(Config{
+		Data:       filepath.Join(t.TempDir(), "attest.json"),
+		SecretsKey: keyHex,
+		Tokens:     map[string]Principal{"adm": {Kind: KindAdmin, ID: "admin-cli"}},
+		PublicURL:  "https://attest.example.com",
+		OIDC:       &OIDCConfig{Issuer: kc.URL + "/realms/home", ClientID: "attest-enroll"},
+	}, time.Now)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.settingsMu.Lock()
+	srv.updateLocked(httptest.NewRecorder(), func(st *Settings) error { st.Provider = "keycloak"; return nil }, false)
+	srv.settingsMu.Unlock()
+
+	buf, _ := json.Marshal(map[string]any{
+		"keycloakBaseUrl": kc.URL, "keycloakRealm": "home",
+		"clientId": "attest-directory", "clientSecret": "kc-secret",
+		"selectedGroups": []string{"resident"},
+	})
+	req := httptest.NewRequest(http.MethodPut, "/v1/directory/config", bytes.NewReader(buf))
+	req.Header.Set("Authorization", "Bearer adm")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put config: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var mayaID string
+	for _, ident := range srv.registry.List() {
+		if ident.Provider != nil && ident.Provider.Subject == "u-maya" {
+			mayaID = ident.ID
+		}
+	}
+	if mayaID == "" || len(srv.rbac.Roles(mayaID)) != 1 || srv.rbac.Roles(mayaID)[0] != "resident" {
+		t.Fatalf("expected u-maya linked with resident role, id=%q roles=%v", mayaID, srv.rbac.Roles(mayaID))
+	}
+
+	// Remove Maya from the last selected group; next sync must clear her RBAC roles.
+	mu.Lock()
+	inResident = false
+	mu.Unlock()
+	if _, err := srv.SyncDirectoryOnce(context.Background()); err != nil {
+		t.Fatalf("resync after removal: %v", err)
+	}
+	if got := srv.rbac.Roles(mayaID); len(got) != 0 {
+		t.Fatalf("expected RBAC roles cleared after removal from last selected group, got %v", got)
+	}
+}

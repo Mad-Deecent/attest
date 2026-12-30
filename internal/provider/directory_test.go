@@ -305,3 +305,72 @@ func TestKeycloakDirectoryProbeAndSnapshot(t *testing.T) {
 		t.Fatalf("expected u-3 in snapshot")
 	}
 }
+
+func TestKeycloakDirectoryRejectsIncompleteTargetsAndPages(t *testing.T) {
+	// 1. 101 targets with SyncAllGroups=true must fail closed.
+	srv101 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		case r.URL.Path == "/admin/realms/home/roles":
+			var roles []map[string]any
+			if r.URL.Query().Get("first") == "0" {
+				for i := 0; i < 100; i++ {
+					roles = append(roles, map[string]any{"name": "role-" + strings.Repeat("0", 3-len(string(rune('0'+i%10)))) + "x" + string(rune('a'+i/26)) + string(rune('a'+i%26))})
+				}
+			} else {
+				roles = append(roles, map[string]any{"name": "role-extra-101"})
+			}
+			_ = json.NewEncoder(w).Encode(roles)
+		case r.URL.Path == "/admin/realms/home/groups":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv101.Close()
+
+	kd101 := KeycloakDirectory{
+		BaseURL: srv101.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
+		SyncAllGroups: true, Client: srv101.Client(),
+	}
+	if _, err := kd101.Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "exceeds limit of 100") {
+		t.Fatalf("expected incomplete target limit error for 101 targets, got %v", err)
+	}
+
+	// 2. 2,001 users (20 full pages + 1 user on page 21) must fail closed.
+	srv2001 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		case r.URL.Path == "/admin/realms/home/roles":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/groups":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/users":
+			first := r.URL.Query().Get("first")
+			if first == "2000" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "u-2001", "email": "u2001@example.com"}})
+				return
+			}
+			var batch []map[string]any
+			for i := 0; i < 100; i++ {
+				batch = append(batch, map[string]any{"id": first + "-" + string(rune('a'+i/26)) + string(rune('a'+i%26)), "email": "u@example.com"})
+			}
+			_ = json.NewEncoder(w).Encode(batch)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv2001.Close()
+
+	kd2001 := KeycloakDirectory{
+		BaseURL: srv2001.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
+		SyncAllGroups: true, Client: srv2001.Client(),
+	}
+	if _, err := kd2001.Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "exceeded 20 pages") {
+		t.Fatalf("expected incomplete pagination error for 2001 users, got %v", err)
+	}
+}

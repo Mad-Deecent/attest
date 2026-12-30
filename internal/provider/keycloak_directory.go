@@ -162,11 +162,17 @@ func (d KeycloakDirectory) sysRoleSet() map[string]bool {
 
 func (a *kcAdmin) listRealmRoles(ctx context.Context) ([]kcRoleRep, error) {
 	var all []kcRoleRep
-	for page := 0; page < kcMaxPages; page++ {
+	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcRoleRep
 		path := fmt.Sprintf("/roles?first=%d&max=%d", page*kcPageSize, kcPageSize)
 		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
+		}
+		if page == kcMaxPages {
+			if len(batch) > 0 {
+				return nil, fmt.Errorf("keycloak: roles exceeded %d pages; refusing incomplete sync", kcMaxPages)
+			}
+			break
 		}
 		all = append(all, batch...)
 		if len(batch) < kcPageSize {
@@ -178,11 +184,17 @@ func (a *kcAdmin) listRealmRoles(ctx context.Context) ([]kcRoleRep, error) {
 
 func (a *kcAdmin) listRealmGroups(ctx context.Context) ([]kcGroupRep, error) {
 	var all []kcGroupRep
-	for page := 0; page < kcMaxPages; page++ {
+	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcGroupRep
 		path := fmt.Sprintf("/groups?first=%d&max=%d&briefRepresentation=true", page*kcPageSize, kcPageSize)
 		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
+		}
+		if page == kcMaxPages {
+			if len(batch) > 0 {
+				return nil, fmt.Errorf("keycloak: groups exceeded %d pages; refusing incomplete sync", kcMaxPages)
+			}
+			break
 		}
 		flattenGroups(batch, 0, &all)
 		if len(batch) < kcPageSize {
@@ -211,7 +223,7 @@ func flattenGroups(in []kcGroupRep, depth int, out *[]kcGroupRep) {
 
 func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserRep, error) {
 	var all []kcUserRep
-	for page := 0; page < kcMaxPages; page++ {
+	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/roles/%s/users?first=%d&max=%d", url.PathEscape(roleName), page*kcPageSize, kcPageSize)
 		status, err := a.admin(ctx, http.MethodGet, path, nil, &batch)
@@ -220,6 +232,12 @@ func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserR
 		}
 		if status == http.StatusNotFound {
 			return nil, nil
+		}
+		if page == kcMaxPages {
+			if len(batch) > 0 {
+				return nil, fmt.Errorf("keycloak: role %q users exceeded %d pages; refusing incomplete sync", roleName, kcMaxPages)
+			}
+			break
 		}
 		all = append(all, batch...)
 		if len(batch) < kcPageSize {
@@ -231,7 +249,7 @@ func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserR
 
 func (a *kcAdmin) listGroupMembers(ctx context.Context, groupID string) ([]kcUserRep, error) {
 	var all []kcUserRep
-	for page := 0; page < kcMaxPages; page++ {
+	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/groups/%s/members?first=%d&max=%d", url.PathEscape(groupID), page*kcPageSize, kcPageSize)
 		status, err := a.admin(ctx, http.MethodGet, path, nil, &batch)
@@ -240,6 +258,12 @@ func (a *kcAdmin) listGroupMembers(ctx context.Context, groupID string) ([]kcUse
 		}
 		if status == http.StatusNotFound {
 			return nil, nil
+		}
+		if page == kcMaxPages {
+			if len(batch) > 0 {
+				return nil, fmt.Errorf("keycloak: group %q members exceeded %d pages; refusing incomplete sync", groupID, kcMaxPages)
+			}
+			break
 		}
 		all = append(all, batch...)
 		if len(batch) < kcPageSize {
@@ -251,11 +275,17 @@ func (a *kcAdmin) listGroupMembers(ctx context.Context, groupID string) ([]kcUse
 
 func (a *kcAdmin) listAllUsers(ctx context.Context) ([]kcUserRep, error) {
 	var all []kcUserRep
-	for page := 0; page < kcMaxPages; page++ {
+	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/users?first=%d&max=%d", page*kcPageSize, kcPageSize)
 		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
+		}
+		if page == kcMaxPages {
+			if len(batch) > 0 {
+				return nil, fmt.Errorf("keycloak: users exceeded %d pages; refusing incomplete sync", kcMaxPages)
+			}
+			break
 		}
 		all = append(all, batch...)
 		if len(batch) < kcPageSize {
@@ -444,17 +474,18 @@ func (d KeycloakDirectory) Snapshot(ctx context.Context) (DirectorySnapshot, err
 		}
 	}
 
-	targets := 0
-	memberCounts := map[string]int{}
+	var targets []DirectoryGroup
 	for _, dg := range catalog {
-		shouldResolve := sysSet[dg.Name] || d.SyncAllGroups || selectedSet[dg.Name]
-		if !shouldResolve {
-			continue
+		if sysSet[dg.Name] || d.SyncAllGroups || selectedSet[dg.Name] {
+			targets = append(targets, dg)
 		}
-		if targets >= kcMaxTargets {
-			break
-		}
-		targets++
+	}
+	if len(targets) > kcMaxTargets {
+		return DirectorySnapshot{}, fmt.Errorf("keycloak: %d synced roles/groups exceeds limit of %d; refusing incomplete sync", len(targets), kcMaxTargets)
+	}
+
+	memberCounts := map[string]int{}
+	for _, dg := range targets {
 		var members []kcUserRep
 		if dg.Kind == GroupKindGroup {
 			gid := groupIDs[dg.Name]
