@@ -527,7 +527,11 @@ func (s *Server) discoverIntegration(w http.ResponseWriter, r *http.Request, _ P
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	status, _ := s.publishDiscoverySnapshot(ig, snap)
+	status, ok := s.publishDiscoverySnapshot(ig, snap)
+	if !ok {
+		fail(w, http.StatusConflict, "integration changed or was removed during discovery; please retry")
+		return
+	}
 	annotated := integration.AnnotateDeviceStatus(ig, snap.Devices)
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusOK, map[string]any{
