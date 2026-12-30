@@ -343,7 +343,12 @@ class Store:
                 "status": status,
             }
             if prev.get("refs"):
-                entry["refs"] = prev["refs"]
+                if prev.get("model") == model:
+                    entry["refs"] = prev["refs"]
+                else:
+                    old_keys = [str(r.get("blobKey", "")) for r in prev["refs"] if r.get("blobKey")]
+                    if old_keys:
+                        self._enqueue_pending(meta, old_keys, owner=identity, reason="evict")
             prints[identity] = entry
             self._write(self._compose(prints, meta))
 
@@ -472,7 +477,7 @@ class Store:
                 "status": eff_status,
                 "refs": [r.to_json() for r in refs],
             }
-            if blob_store is not None and to_delete:
+            if to_delete:
                 self._enqueue_pending(meta, to_delete, owner=identity, reason="evict")
             try:
                 self._write(self._compose(prints, meta))
@@ -486,10 +491,14 @@ class Store:
             primary = _primary_ref_obj(refs)
             total = len(refs)
 
-            if blob_store is not None and to_delete:
-                del_set = set(to_delete)
-                self._drain_pending_for(blob_store, meta, lambda p: p.get("owner") == identity and p.get("value") in del_set)
-                self._write(self._compose(prints, meta))
+            if blob_store is not None:
+                matched, _ = self._drain_pending_for(
+                    blob_store,
+                    meta,
+                    lambda p: p.get("owner") == identity and p.get("reason", "evict") == "evict",
+                )
+                if matched:
+                    self._write(self._compose(prints, meta))
         return (primary.ref_id if primary else None), total, crop_saved
 
     def merge(
@@ -591,7 +600,7 @@ class Store:
             for p in meta["pendingDeletes"]:
                 if p.get("owner") == source_id and p.get("reason") in ("evict", "staged"):
                     p["owner"] = target_id
-            if blob_store is not None and evict_keys:
+            if evict_keys:
                 self._enqueue_pending(meta, evict_keys, owner=target_id, reason="evict")
             merges[source_id] = {
                 "targetId": target_id,
@@ -601,14 +610,14 @@ class Store:
             # Single atomic write: zero blob writes/copies occur beforehand.
             self._write(self._compose(prints, meta))
 
-            if blob_store is not None and evict_keys:
-                evict_set = set(evict_keys)
-                _, err = self._drain_pending_for(
+            if blob_store is not None:
+                matched, err = self._drain_pending_for(
                     blob_store,
                     meta,
-                    lambda p: p.get("owner") == target_id and p.get("value") in evict_set,
+                    lambda p: p.get("owner") == target_id and p.get("reason", "evict") == "evict",
                 )
-                self._write(self._compose(prints, meta))
+                if matched:
+                    self._write(self._compose(prints, meta))
                 if err is not None:
                     raise err
             return (primary.ref_id if primary else None), total

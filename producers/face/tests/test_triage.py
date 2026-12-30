@@ -370,7 +370,8 @@ def test_pending_delete_blocks_merge_eviction_transfers_and_staged_crash_cleans(
     monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("evict fail")))
     store.add_sample("I", v1, "m", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
     assert blobs.get(f"I/{i_ref}.jpg") is not None
-    store.merge("I", "J", blob_store=blobs)
+    with pytest.raises(OSError, match="evict fail"):
+        store.merge("I", "J", blob_store=blobs)
     with pytest.raises(OSError, match="evict fail"):
         Store(tmp_path).delete("J", blob_store=blobs)
     monkeypatch.setattr(blobs, "delete", orig_delete)
@@ -543,6 +544,82 @@ def test_tmp_unlink_permission_error_owner_authority_and_deleting_marker(tmp_pat
     with pytest.raises(ValueError, match="unfinished deletion"):
         reopened.add_sample("ACT", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
     assert reopened.delete("ACT", blob_store=blobs) is True
+
+
+def test_merge_eviction_without_blob_store_journals_evicted_crop(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    a_ref, _, _ = store.add_sample("A", v1, "m1", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.80)
+    b_ref, _, _ = store.add_sample("B", v1, "m1", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
+    assert a_ref and b_ref
+    a_key = f"A/{a_ref}.jpg"
+    b_key = f"B/{b_ref}.jpg"
+
+    # Merge without blob_store retaining B's higher-quality crop must still journal A's evicted key.
+    store.merge("A", "B", max_refs=1)
+    env = json.loads(store.path.read_text())
+    assert any(
+        p.get("kind") == "key" and p.get("value") == a_key and p.get("owner") == "B" and p.get("reason") == "evict"
+        for p in env["pendingDeletes"]
+    )
+
+    reopened = Store(tmp_path)
+    assert reopened.delete("B", blob_store=blobs) is True
+    assert reopened.delete("A", blob_store=blobs) is False
+    assert blobs.get(a_key) is None
+    assert blobs.get(b_key) is None
+    assert json.loads(store.path.read_text())["pendingDeletes"] == []
+
+
+def test_model_replacement_without_blob_store_journals_transferred_crop(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    a_ref, _, _ = store.add_sample("A", v1, "m1", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.90)
+    assert a_ref
+    a_key = f"A/{a_ref}.jpg"
+    store.merge("A", "B", blob_store=blobs)
+
+    # Model change via add_sample without blob_store must still journal the transferred A crop.
+    store.add_sample("B", v1, "m2")
+    env = json.loads(store.path.read_text())
+    assert any(
+        p.get("kind") == "key" and p.get("value") == a_key and p.get("owner") == "B" and p.get("reason") == "evict"
+        for p in env["pendingDeletes"]
+    )
+
+    reopened = Store(tmp_path)
+    assert reopened.delete("B", blob_store=blobs) is True
+    assert reopened.delete("A", blob_store=blobs) is False
+    assert blobs.get(a_key) is None
+    assert json.loads(store.path.read_text())["pendingDeletes"] == []
+
+
+def test_put_model_replacement_without_blob_store_journals_crop(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    a_ref, _, _ = store.add_sample("A", v1, "m1", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.90)
+    assert a_ref
+    a_key = f"A/{a_ref}.jpg"
+    store.merge("A", "B", blob_store=blobs)
+
+    # Model change via put() must drop stale refs and journal them under B.
+    store.put("B", v1, "m2")
+    reopened = Store(tmp_path)
+    assert reopened.list_refs("B") == []
+    env = json.loads(store.path.read_text())
+    assert any(
+        p.get("kind") == "key" and p.get("value") == a_key and p.get("owner") == "B" and p.get("reason") == "evict"
+        for p in env["pendingDeletes"]
+    )
+    assert reopened.delete("B", blob_store=blobs) is True
+    assert blobs.get(a_key) is None
+    assert json.loads(store.path.read_text())["pendingDeletes"] == []
 
 
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
