@@ -287,6 +287,7 @@ class FaceProcessor:
                                 event_id=event_id,
                                 snapshot_ref=primary_ref,
                                 snapshot_count=ref_count,
+                                attach_only=True,
                             )
                         except Exception:
                             pass

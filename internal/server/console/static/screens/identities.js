@@ -379,7 +379,7 @@ function userDetail(dir, u) {
           })}
         </div>
         <div class="acts mt-8">
-          <button type="button" class="btn sm primary" ${u.localProfile ? raw(`data-save-local-groups="${u.identityId}"`) : raw(`data-save-user-groups="${u.id}"`)} ${dirtyGroups ? '' : raw('disabled')}>Save groups</button>
+          <button type="button" class="btn sm primary" data-save-groups="${u.localProfile ? u.identityId : u.id}" data-save-local="${u.localProfile ? '1' : '0'}" ${dirtyGroups ? '' : raw('disabled')}>Save groups</button>
           ${dirtyGroups ? html`<button type="button" class="btn quiet sm" data-reset-user-groups>Reset</button>` : ''}
         </div>
       ` : html`
@@ -692,18 +692,6 @@ function wire(main) {
 
   main.querySelectorAll('[data-open-add-profile]').forEach((b) => b.addEventListener('click', () => openAddProfile()));
   main.querySelectorAll('[data-open-edit-profile]').forEach((b) => b.addEventListener('click', () => openEditProfile(b.getAttribute('data-open-edit-profile') || '')));
-  main.querySelector('[data-save-local-groups]')?.addEventListener('click', async (e) => {
-    const id = /** @type {Element} */ (e.currentTarget).getAttribute('data-save-local-groups') || '';
-    st.actionErr = ''; st.actionMsg = '';
-    try {
-      await putJSON(`/v1/identities/${encodeURIComponent(id)}/profile`, { groups: [...st.draftUserGroups] });
-      st.dir = await get('/v1/directory');
-      st.groupEditUser = null;
-      st.actionMsg = 'Updated local profile groups.';
-      announce(st.actionMsg);
-    } catch (err) { st.actionErr = plain(err); }
-    draw();
-  });
   main.querySelectorAll('[data-del-ident]').forEach((b) => b.addEventListener('click', async () => {
     const id = b.getAttribute('data-del-ident') || '';
     st.actionErr = ''; st.actionMsg = '';
@@ -778,14 +766,22 @@ function wire(main) {
     draw();
   }));
   main.querySelector('[data-reset-user-groups]')?.addEventListener('click', () => { st.groupEditUser = null; draw(); });
-  main.querySelector('[data-save-user-groups]')?.addEventListener('click', async (e) => {
-    const id = /** @type {Element} */ (e.currentTarget).getAttribute('data-save-user-groups') || '';
+  main.querySelector('[data-save-groups]')?.addEventListener('click', async (e) => {
+    const btn = /** @type {Element} */ (e.currentTarget);
+    const id = btn.getAttribute('data-save-groups') || '';
+    const isLocal = btn.getAttribute('data-save-local') === '1';
     st.actionErr = ''; st.actionMsg = '';
     try {
-      const res = await putJSON(`/v1/directory/users/${encodeURIComponent(id)}/groups`, { groups: [...st.draftUserGroups] });
-      st.dir = res.directory;
+      if (isLocal) {
+        await putJSON(`/v1/identities/${encodeURIComponent(id)}/profile`, { groups: [...st.draftUserGroups] });
+        st.dir = await get('/v1/directory');
+        st.actionMsg = 'Updated local profile groups.';
+      } else {
+        const res = await putJSON(`/v1/directory/users/${encodeURIComponent(id)}/groups`, { groups: [...st.draftUserGroups] });
+        st.dir = res.directory;
+        st.actionMsg = 'Updated user groups.';
+      }
       st.groupEditUser = null;
-      st.actionMsg = 'Updated user groups.';
       announce(st.actionMsg);
     } catch (err) { st.actionErr = plain(err); }
     draw();

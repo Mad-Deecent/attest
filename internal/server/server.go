@@ -177,6 +177,7 @@ type Server struct {
 	live              atomic.Pointer[live]
 	settingsMu         sync.Mutex
 	saveMu             sync.Mutex
+	triageMu           sync.Mutex
 	unknownMu          sync.Mutex
 	nextUnknown        int
 	now                func() time.Time
@@ -433,12 +434,15 @@ func (s *Server) putRoles(w http.ResponseWriter, r *http.Request, _ Principal) {
 
 func (s *Server) deleteIdentity(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
-	ident, ok := s.registry.Get(id)
-	if !ok {
+	s.triageMu.Lock()
+	defer s.triageMu.Unlock()
+	if !s.registry.Has(id) {
 		fail(w, http.StatusNotFound, "no such identity")
 		return
 	}
-	if s.faceAdmin != nil && (ident.FaceEnrolledAt != nil || ident.SnapshotRef != "") {
+	// Always clean up attest-face when configured so sightings saved before
+	// metadata synced can never leave orphaned biometrics behind.
+	if s.faceAdmin != nil {
 		if status, err := s.faceAdmin.Delete(r.Context(), id); err != nil && status != http.StatusNotFound {
 			fail(w, http.StatusBadGateway, "could not delete face data from attest-face: "+err.Error())
 			return

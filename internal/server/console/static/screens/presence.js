@@ -18,6 +18,7 @@ const st = {
   /** @type {PresenceEntry[]|null} */ entries: null,
   /** @type {any[]} */ people: [],
   /** @type {any[]} */ groups: [],
+  /** @type {Record<string, { targetId: string, name: string, group: string }>} */ drafts: {},
   error: '',
   actionErr: '',
   zone: 'all',
@@ -25,6 +26,25 @@ const st = {
   /** @type {HTMLElement|null} */ main: null,
   /** @type {number|null} */ timer: null,
 };
+
+/** @param {string} id */
+function draftFor(id) {
+  if (!st.drafts[id]) st.drafts[id] = { targetId: '', name: '', group: '' };
+  return st.drafts[id];
+}
+
+function isEditingTriage() {
+  const active = document.activeElement;
+  if (active && active.closest('#pres-merge-form, #pres-promote-form')) return true;
+  if (st.sel) {
+    const entry = (st.entries || []).find((e) => e.subject.key === st.sel);
+    if (entry?.identityId) {
+      const d = st.drafts[entry.identityId];
+      if (d && (d.targetId || d.name || d.group)) return true;
+    }
+  }
+  return false;
+}
 
 /** @type {import('../lib/shell.js').Screen} */
 export const presence = {
@@ -38,7 +58,7 @@ export const presence = {
     else draw();
     if (!st.timer) {
       st.timer = window.setInterval(() => {
-        if (st.main?.dataset.shown === 'presence') load(true);
+        if (st.main?.dataset.shown === 'presence' && !isEditingTriage()) load(true);
       }, 4000);
     }
   },
@@ -50,6 +70,7 @@ export const presence = {
 };
 
 async function load(silent = false) {
+  if (silent && isEditingTriage()) return;
   if (!silent) { st.error = ''; st.actionErr = ''; draw(); }
   try {
     st.entries = await get('/v1/presence') || [];
@@ -61,6 +82,7 @@ async function load(silent = false) {
   } catch (e) {
     if (!silent) st.error = plain(e);
   }
+  if (silent && isEditingTriage()) return;
   draw();
 }
 
@@ -168,26 +190,30 @@ function detailView(e) {
     </div>
     ${e.diagnostic ? html`<p class="consequence mb-12">${e.diagnostic}</p>` : ''}
     ${st.actionErr ? html`<p class="problem mb-12">${st.actionErr}</p>` : ''}
-    ${isUnkIdent ? html`<div class="triage-grid mb-12">
+    ${isUnkIdent ? (() => {
+      const dr = draftFor(e.identityId || '');
+      return html`<div class="triage-grid mb-12">
       ${mergeTargets.length ? html`<form class="triage-card" id="pres-merge-form" data-unk-id="${e.identityId}">
         <h4>That’s an existing person</h4>
         <div class="inline-row mt-8">
           <select name="targetId" class="inline-sel" required>
-            ${mergeTargets.map((p) => html`<option value="${p.identityId}">${p.displayName || p.email || p.id}</option>`)}
+            <option value="" ${dr.targetId === '' ? raw('selected') : ''}>Choose a person…</option>
+            ${mergeTargets.map((p) => html`<option value="${p.identityId}" ${dr.targetId === p.identityId ? raw('selected') : ''}>${p.displayName || p.email || p.id}</option>`)}
           </select>
-          <button type="submit" class="btn primary sm">Merge</button>
+          <button type="submit" class="btn primary sm" ${dr.targetId ? '' : raw('disabled')}>Merge</button>
         </div>
       </form>` : ''}
       <form class="triage-card" id="pres-promote-form" data-unk-id="${e.identityId}">
         <h4>Promote to new person</h4>
         <div class="fields-2 mt-8">
-          <label class="field">Name<input name="displayName" placeholder="e.g. Maria" required></label>
-          <label class="field">Group (optional)<input class="mono-in" name="newGroup" list="pres-group-choices" placeholder="e.g. housekeeper"></label>
+          <label class="field">Name<input name="displayName" value="${dr.name}" placeholder="e.g. Maria" required></label>
+          <label class="field">Group (optional)<input class="mono-in" name="newGroup" value="${dr.group}" list="pres-group-choices" placeholder="e.g. housekeeper"></label>
         </div>
         <datalist id="pres-group-choices">${st.groups.map((g) => html`<option value="${g.name}"></option>`)}</datalist>
         <div class="acts mt-8"><button type="submit" class="btn primary sm">Promote</button><a class="btn sm" href="${href('identities', e.identityId || '')}?tab=unrecognized">Full triage →</a></div>
       </form>
-    </div>` : ''}
+    </div>`;
+    })() : ''}
     <div class="ttl-grid">
       <div class="ttl-item"><div class="b">presumed</div><div class="v${byBand.presumed ? '' : ' off'}">${byBand.presumed ? fmtTTL(byBand.presumed) : 'lapsed'}</div></div>
       <div class="ttl-item"><div class="b">confident</div><div class="v${byBand.confident ? '' : ' off'}">${byBand.confident ? fmtTTL(byBand.confident) : 'lapsed'}</div></div>
@@ -216,31 +242,48 @@ function wire(root) {
     policy.openSimulator({ subject: subj });
   });
   const mForm = /** @type {HTMLFormElement|null} */ (root.querySelector('#pres-merge-form'));
-  if (mForm) mForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
+  if (mForm) {
     const uid = mForm.getAttribute('data-unk-id') || '';
-    const targetId = String(new FormData(mForm).get('targetId') || '').trim();
-    st.actionErr = '';
-    try {
-      const merged = await post(`/v1/identities/${encodeURIComponent(uid)}/merge`, { targetId });
-      announce(`Merged into ${merged.displayName}.`);
-      await load();
-    } catch (err) { st.actionErr = plain(err); draw(); }
-  });
+    const sel = /** @type {HTMLSelectElement|null} */ (mForm.querySelector('select[name="targetId"]'));
+    const btn = /** @type {HTMLButtonElement|null} */ (mForm.querySelector('button[type="submit"]'));
+    sel?.addEventListener('change', () => {
+      draftFor(uid).targetId = sel.value;
+      if (btn) btn.disabled = !sel.value;
+    });
+    mForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const targetId = String(new FormData(mForm).get('targetId') || '').trim();
+      if (!targetId) { st.actionErr = 'Choose a person before merging.'; draw(); return; }
+      st.actionErr = '';
+      try {
+        const merged = await post(`/v1/identities/${encodeURIComponent(uid)}/merge`, { targetId });
+        delete st.drafts[uid];
+        announce(`Merged into ${merged.displayName}.`);
+        await load();
+      } catch (err) { st.actionErr = plain(err); draw(); }
+    });
+  }
   const pForm = /** @type {HTMLFormElement|null} */ (root.querySelector('#pres-promote-form'));
-  if (pForm) pForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
+  if (pForm) {
     const uid = pForm.getAttribute('data-unk-id') || '';
-    const fd = new FormData(pForm);
-    const g = String(fd.get('newGroup') || '').trim();
-    st.actionErr = '';
-    try {
-      const promoted = await post(`/v1/identities/${encodeURIComponent(uid)}/promote`, {
-        displayName: String(fd.get('displayName') || '').trim(),
-        groups: g ? [g] : [],
-      });
-      announce(`Promoted ${promoted.displayName}.`);
-      await load();
-    } catch (err) { st.actionErr = plain(err); draw(); }
-  });
+    const nameIn = /** @type {HTMLInputElement|null} */ (pForm.querySelector('input[name="displayName"]'));
+    const groupIn = /** @type {HTMLInputElement|null} */ (pForm.querySelector('input[name="newGroup"]'));
+    nameIn?.addEventListener('input', () => { draftFor(uid).name = nameIn.value; });
+    groupIn?.addEventListener('input', () => { draftFor(uid).group = groupIn.value; });
+    pForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(pForm);
+      const g = String(fd.get('newGroup') || '').trim();
+      st.actionErr = '';
+      try {
+        const promoted = await post(`/v1/identities/${encodeURIComponent(uid)}/promote`, {
+          displayName: String(fd.get('displayName') || '').trim(),
+          groups: g ? [g] : [],
+        });
+        delete st.drafts[uid];
+        announce(`Promoted ${promoted.displayName}.`);
+        await load();
+      } catch (err) { st.actionErr = plain(err); draw(); }
+    });
+  }
 }

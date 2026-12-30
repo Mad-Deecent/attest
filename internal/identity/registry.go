@@ -246,6 +246,10 @@ func (r *Registry) UpdateProfile(id string, in ProfileInput, promote bool, now t
 	if !ok {
 		return Identity{}, errors.New("no such identity")
 	}
+	// Only promote unrecognized, non-IdP-linked identities.
+	if promote && (!ident.IsUnrecognized() || ident.Provider != nil) {
+		return Identity{}, errors.New("only unrecognized local identities can be promoted")
+	}
 	if in.DisplayName != "" {
 		ident.DisplayName = in.DisplayName
 	}
@@ -261,9 +265,11 @@ func (r *Registry) UpdateProfile(id string, in ProfileInput, promote bool, now t
 	return ident, nil
 }
 
-// RecordSighting increments an identity's sighting metadata without touching
-// its profile, status, or roles.
-func (r *Registry) RecordSighting(id, zone, snapshotRef string, snapshotCount int, now time.Time) bool {
+// RecordSighting updates an identity's sighting metadata without touching its
+// profile, status, or roles. When attachOnly is true, it attaches reference
+// crop metadata without incrementing SightingCount (used right after creating
+// a new unrecognized identity for the same detection).
+func (r *Registry) RecordSighting(id, zone, snapshotRef string, snapshotCount int, attachOnly bool, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ident, ok := r.ids[id]
@@ -281,7 +287,11 @@ func (r *Registry) RecordSighting(id, zone, snapshotRef string, snapshotCount in
 			ident.LastZone = zone
 		}
 	}
-	ident.SightingCount++
+	if !attachOnly {
+		ident.SightingCount++
+	} else if ident.SightingCount == 0 {
+		ident.SightingCount = 1
+	}
 	if snapshotRef != "" {
 		ident.SnapshotRef = snapshotRef
 		at := now

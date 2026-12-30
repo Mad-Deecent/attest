@@ -342,6 +342,7 @@ class Store:
         was not stored.
         """
         to_delete: list[str] = []
+        written_keys: list[str] = []
         with self._lock, self._file_lock():
             data = self._read()
             src_raw = data.get(source_id)
@@ -365,44 +366,54 @@ class Store:
                 if tgt_raw is not None:
                     to_delete.extend(str(r.get("blobKey", "")) for r in tgt_raw.get("refs", []) if r.get("blobKey"))
 
-            for r in src.refs:
-                new_key = r.blob_key
-                if blob_store is not None and r.blob_key:
-                    blob_data = blob_store.get(r.blob_key)
-                    if blob_data is not None:
-                        new_key = f"{target_id}/{r.ref_id}.jpg"
-                        blob_store.put(new_key, blob_data)
-                    to_delete.append(r.blob_key)
-                combined_refs.append(
-                    CropRef(
-                        ref_id=r.ref_id,
-                        embedding=r.embedding,
-                        face_px=r.face_px,
-                        score=r.score,
-                        captured_at=r.captured_at,
-                        zone=r.zone,
-                        camera_id=r.camera_id,
-                        event_id=r.event_id,
-                        blob_key=new_key,
+            try:
+                for r in src.refs:
+                    new_key = r.blob_key
+                    if blob_store is not None and r.blob_key:
+                        blob_data = blob_store.get(r.blob_key)
+                        if blob_data is not None:
+                            new_key = f"{target_id}/{r.ref_id}.jpg"
+                            blob_store.put(new_key, blob_data)
+                            written_keys.append(new_key)
+                        to_delete.append(r.blob_key)
+                    combined_refs.append(
+                        CropRef(
+                            ref_id=r.ref_id,
+                            embedding=r.embedding,
+                            face_px=r.face_px,
+                            score=r.score,
+                            captured_at=r.captured_at,
+                            zone=r.zone,
+                            camera_id=r.camera_id,
+                            event_id=r.event_id,
+                            blob_key=new_key,
+                        )
                     )
-                )
 
-            combined_refs.sort(key=_quality, reverse=True)
-            kept = combined_refs[:max_refs]
-            for evicted in combined_refs[max_refs:]:
-                if evicted.blob_key:
-                    to_delete.append(evicted.blob_key)
+                combined_refs.sort(key=_quality, reverse=True)
+                kept = combined_refs[:max_refs]
+                for evicted in combined_refs[max_refs:]:
+                    if evicted.blob_key:
+                        to_delete.append(evicted.blob_key)
 
-            data[target_id] = {
-                "embedding": [float(x) for x in merged_vec],
-                "model": src.model,
-                "sampleCount": merged_count,
-                "enrolledAt": enrolled_at,
-                "status": "known",
-                "refs": [r.to_json() for r in kept],
-            }
-            del data[source_id]
-            self._write(data)
+                data[target_id] = {
+                    "embedding": [float(x) for x in merged_vec],
+                    "model": src.model,
+                    "sampleCount": merged_count,
+                    "enrolledAt": enrolled_at,
+                    "status": "known",
+                    "refs": [r.to_json() for r in kept],
+                }
+                del data[source_id]
+                self._write(data)
+            except Exception:
+                if blob_store is not None:
+                    for wk in written_keys:
+                        try:
+                            blob_store.delete(wk)
+                        except OSError:
+                            pass
+                raise
             primary = _primary_ref_obj(kept)
             total = len(kept)
 

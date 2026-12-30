@@ -244,6 +244,7 @@ class Attest:
         observed_at: datetime | None = None,
         snapshot_ref: str = "",
         snapshot_count: int = 0,
+        attach_only: bool = False,
     ) -> None:
         body: dict[str, Any] = {
             "identityId": identity_id,
@@ -256,6 +257,8 @@ class Attest:
             body["snapshotRef"] = snapshot_ref
         if snapshot_count > 0:
             body["snapshotCount"] = snapshot_count
+        if attach_only:
+            body["attachOnly"] = True
         self._post("/v1/producers/face/sightings", body)
 
     def retire_subject(self, key: str) -> None:

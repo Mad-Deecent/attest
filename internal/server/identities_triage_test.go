@@ -342,6 +342,105 @@ func TestDurableUnknownsPromoteMergeAndRestart(t *testing.T) {
 	if face.lastDeleted != alex.ID {
 		t.Fatalf("expected sidecar delete for %s, got %s", alex.ID, face.lastDeleted)
 	}
+
+	// Promoting an already-known or IdP-linked identity MUST fail with 409 Conflict.
+	idpIdent, err := srv2.registry.Link(identity.Provider{Issuer: "https://idp.example", Subject: "sub-1"}, "Owner", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.rbac.SetRoles(idpIdent.ID, []string{"family"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doJSONReq(t, h2, http.MethodPost, "/v1/identities/"+idpIdent.ID+"/promote", "admin-tok", map[string]any{
+		"displayName": "Overwritten",
+		"groups":      []string{"guest"},
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when promoting IdP-linked identity, got %d", rec.Code)
+	}
+	if roles := srv2.rbac.Roles(idpIdent.ID); !slices.Equal(roles, []string{"family"}) {
+		t.Fatalf("IdP-linked roles must remain untouched, got %v", roles)
+	}
+	if rec := doJSONReq(t, h2, http.MethodPost, "/v1/identities/"+u1.ID+"/promote", "admin-tok", map[string]any{
+		"displayName": "Maria Again",
+		"groups":      []string{"guest"},
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when re-promoting already-known identity, got %d", rec.Code)
+	}
+
+	// attachOnly sighting attaches crop metadata without double-counting the first sighting.
+	rec = doJSONReq(t, h2, http.MethodPost, "/v1/producers/face/unrecognized", "face-tok", map[string]any{"zone": "entry"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create u3: got %d", rec.Code)
+	}
+	var u3 struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &u3)
+	rec = doJSONReq(t, h2, http.MethodPost, "/v1/producers/face/sightings", "face-tok", map[string]any{
+		"identityId":    u3.ID,
+		"zone":          "entry",
+		"snapshotRef":   "ref-u3-1",
+		"snapshotCount": 1,
+		"attachOnly":    true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("attachOnly sighting: got %d", rec.Code)
+	}
+	gotU3, _ := srv2.registry.Get(u3.ID)
+	if gotU3.SightingCount != 1 || gotU3.SnapshotRef != "ref-u3-1" {
+		t.Fatalf("expected SightingCount=1 with ref-u3-1 after attachOnly, got %+v", gotU3)
+	}
+
+	// Delete with no FaceEnrolledAt/SnapshotRef still calls attest-face (never skips cleanup).
+	noMeta, err := srv2.registry.CreateProfile(identity.ProfileInput{DisplayName: "NoMeta"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	face.delStatus = http.StatusInternalServerError
+	if rec := doJSONReq(t, h2, http.MethodDelete, "/v1/identities/"+noMeta.ID, "admin-tok", nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when sidecar delete fails on no-meta identity, got %d", rec.Code)
+	}
+	face.delStatus = http.StatusNotFound
+
+	// Concurrent merges of the same source into two targets: exactly one wins, the other gets 404.
+	t1, _ := srv2.registry.CreateProfile(identity.ProfileInput{DisplayName: "T1"}, now)
+	t2, _ := srv2.registry.CreateProfile(identity.ProfileInput{DisplayName: "T2"}, now)
+	face.mergeStatus = http.StatusOK
+	var wg sync.WaitGroup
+	codes := make(chan int, 2)
+	for _, tgt := range []string{t1.ID, t2.ID} {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			r := doJSONReq(t, h2, http.MethodPost, "/v1/identities/"+u3.ID+"/merge", "admin-tok", map[string]any{"targetId": target})
+			codes <- r.Code
+		}(tgt)
+	}
+	wg.Wait()
+	close(codes)
+	var gotCodes []int
+	for c := range codes {
+		gotCodes = append(gotCodes, c)
+	}
+	slices.Sort(gotCodes)
+	if !slices.Equal(gotCodes, []int{http.StatusOK, http.StatusNotFound}) {
+		t.Fatalf("expected concurrent merges to yield [200, 404], got %v", gotCodes)
+	}
+}
+
+func TestEnsureLocalRolesDoesNotMutateLiveSettingsOnFailedSave(t *testing.T) {
+	now := time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC)
+	srv, _ := newTriageTestServer(t, "", nil, func() time.Time { return now })
+	origRoles := len(srv.cur().settings.Policy.Roles)
+	if _, err := srv.ensureLocalRolesExist([]string{"unpersisted-group"}); err == nil {
+		t.Fatalf("expected error without -data file")
+	}
+	if got := len(srv.cur().settings.Policy.Roles); got != origRoles {
+		t.Fatalf("live Policy.Roles mutated on failed save: before=%d after=%d", origRoles, got)
+	}
+	if _, exists := srv.cur().settings.Policy.Roles["unpersisted-group"]; exists {
+		t.Fatalf("unpersisted-group leaked into live Policy.Roles")
+	}
 }
 
 func TestSyncDirectoryPreservesLocalProfilesAndUnrecognized(t *testing.T) {

@@ -38,27 +38,37 @@ func (s *Server) ensureLocalRolesExist(groups []string) ([]string, error) {
 	}
 	s.settingsMu.Lock()
 	st := s.cur().settings
-	policyRoles := st.Policy.Roles
+	// Deep-copy Policy.Roles and Directory before modifying so concurrent readers
+	// never observe partial state and failed saves leave live settings untouched.
+	policyRoles := make(map[string][]string, len(st.Policy.Roles)+len(cleaned))
+	for k, v := range st.Policy.Roles {
+		policyRoles[k] = slices.Clone(v)
+	}
+	var dirCopy *DirectoryConfig
+	if st.Directory != nil {
+		cp := *st.Directory
+		cp.SelectedGroups = slices.Clone(st.Directory.SelectedGroups)
+		cp.IgnoredGroups = slices.Clone(st.Directory.IgnoredGroups)
+		cp.CustomGroups = slices.Clone(st.Directory.CustomGroups)
+		dirCopy = &cp
+	} else {
+		dirCopy = &DirectoryConfig{}
+	}
 	added := false
 	for _, g := range cleaned {
 		if _, ok := policyRoles[g]; !ok {
-			if policyRoles == nil {
-				policyRoles = map[string][]string{}
-			}
 			policyRoles[g] = []string{}
 			added = true
 		}
-		if st.Directory == nil {
-			st.Directory = &DirectoryConfig{}
-		}
-		if g != "unknown" && !slices.Contains(st.Directory.CustomGroups, g) {
-			st.Directory.CustomGroups = append(st.Directory.CustomGroups, g)
-			slices.Sort(st.Directory.CustomGroups)
+		if g != "unknown" && !slices.Contains(dirCopy.CustomGroups, g) {
+			dirCopy.CustomGroups = append(dirCopy.CustomGroups, g)
+			slices.Sort(dirCopy.CustomGroups)
 			added = true
 		}
 	}
 	if added {
 		st.Policy.Roles = policyRoles
+		st.Directory = dirCopy
 		_, err := s.applyRoles(st, true)
 		s.settingsMu.Unlock()
 		if err != nil {
@@ -198,8 +208,13 @@ func (s *Server) updateIdentityProfile(w http.ResponseWriter, r *http.Request, _
 
 func (s *Server) promoteUnrecognized(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
-	if _, ok := s.registry.Get(id); !ok {
+	existing, ok := s.registry.Get(id)
+	if !ok {
 		fail(w, http.StatusNotFound, "no such identity")
+		return
+	}
+	if !existing.IsUnrecognized() || existing.Provider != nil {
+		fail(w, http.StatusConflict, "only unrecognized local identities can be promoted")
 		return
 	}
 	var body profileRequest
@@ -217,16 +232,30 @@ func (s *Server) promoteUnrecognized(w http.ResponseWriter, r *http.Request, _ P
 		return
 	}
 	// Replace the default "unknown" group with the explicitly chosen groups.
-	if err := s.rbac.SetRoles(id, groups); err != nil {
-		fail(w, http.StatusBadRequest, err.Error())
+	s.triageMu.Lock()
+	defer s.triageMu.Unlock()
+	cur, ok := s.registry.Get(id)
+	if !ok {
+		fail(w, http.StatusNotFound, "no such identity")
 		return
 	}
+	if !cur.IsUnrecognized() || cur.Provider != nil {
+		fail(w, http.StatusConflict, "only unrecognized local identities can be promoted")
+		return
+	}
+	prevRoles := s.rbac.Roles(id)
 	updated, err := s.registry.UpdateProfile(id, in, true, s.now())
 	if err != nil {
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := s.rbac.SetRoles(id, groups); err != nil {
+		_, _ = s.registry.Put(id, cur.DisplayName, cur.UpdatedAt)
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !s.commit(w) {
+		_ = s.rbac.SetRoles(id, prevRoles)
 		return
 	}
 	reply(w, http.StatusOK, identityView{Identity: updated, Roles: groups})
@@ -249,6 +278,10 @@ func (s *Server) mergeIdentity(w http.ResponseWriter, r *http.Request, _ Princip
 		fail(w, http.StatusBadRequest, "cannot merge an identity into itself")
 		return
 	}
+
+	s.triageMu.Lock()
+	defer s.triageMu.Unlock()
+
 	source, ok := s.registry.Get(sourceID)
 	if !ok {
 		fail(w, http.StatusNotFound, "source identity not found")
@@ -259,9 +292,11 @@ func (s *Server) mergeIdentity(w http.ResponseWriter, r *http.Request, _ Princip
 		return
 	}
 
+	// Always ask attest-face to merge when configured (never skip based on cached
+	// enrollment flags, since a sighting may have persisted before metadata synced).
 	var mergedRef string
 	var mergedCount int
-	if s.faceAdmin != nil && (source.FaceEnrolledAt != nil || source.SnapshotRef != "") {
+	if s.faceAdmin != nil {
 		ref, cnt, status, err := s.faceAdmin.Merge(r.Context(), sourceID, targetID)
 		if err != nil && status != http.StatusNotFound {
 			fail(w, http.StatusBadGateway, "could not merge face data in attest-face: "+err.Error())

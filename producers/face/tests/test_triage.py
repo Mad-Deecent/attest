@@ -159,9 +159,28 @@ def test_cluster_unknowns_then_match_existing(tmp_path: Path) -> None:
     assert store.get("unk-1") is not None
 
     # Second sighting in another room collapses onto unk-1 instead of creating unk-2.
+    assert attest.sightings[0].get("attach_only") is True
     proc.process_snapshot("cam2", "dining-room", "ev2", jpeg)
     assert len(attest.created) == 1
-    assert any(s["identityId"] == "unk-1" and s["zone"] == "dining-room" for s in attest.sightings)
+    assert any(s["identityId"] == "unk-1" and s["zone"] == "dining-room" and not s.get("attach_only") for s in attest.sightings)
+
+
+def test_merge_rolls_back_copied_blobs_on_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    ref_id, _, _ = store.add_sample("src-rb", v1, "test-model", status="unrecognized", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    assert ref_id
+
+    def _boom(data: dict[str, Any]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_write", _boom)
+    with pytest.raises(OSError, match="disk full"):
+        store.merge("src-rb", "tgt-rb", blob_store=blobs)
+    # Copied target blob must have been rolled back, source blob intact.
+    assert blobs.get(f"tgt-rb/{ref_id}.jpg") is None
+    assert blobs.get(f"src-rb/{ref_id}.jpg") is not None
 
 
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:

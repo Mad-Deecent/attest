@@ -422,6 +422,7 @@ func (s *Server) recordFaceSighting(w http.ResponseWriter, r *http.Request, p Pr
 		ObservedAt    string `json:"observedAt"`
 		SnapshotRef   string `json:"snapshotRef"`
 		SnapshotCount int    `json:"snapshotCount"`
+		AttachOnly    bool   `json:"attachOnly"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -437,7 +438,7 @@ func (s *Server) recordFaceSighting(w http.ResponseWriter, r *http.Request, p Pr
 			observedAt = parsed
 		}
 	}
-	if !s.registry.RecordSighting(id, strings.TrimSpace(body.Zone), strings.TrimSpace(body.SnapshotRef), body.SnapshotCount, observedAt) {
+	if !s.registry.RecordSighting(id, strings.TrimSpace(body.Zone), strings.TrimSpace(body.SnapshotRef), body.SnapshotCount, body.AttachOnly, observedAt) {
 		fail(w, http.StatusNotFound, "no such identity")
 		return
 	}
