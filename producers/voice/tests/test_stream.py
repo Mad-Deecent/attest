@@ -207,6 +207,98 @@ def test_stream_supervisor_namespaces_integrations_and_serializes_replacement(tm
         fake.close()
 
 
+def test_stream_supervisor_defers_replacement_until_retiring_worker_exits_and_stop_joins_retiring(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        events: list[str] = []
+        started_old = threading.Event()
+        release_old = threading.Event()
+        started_new = threading.Event()
+
+        def record_emit(ev: dict) -> None:
+            events.append(f"{ev['type']}:{ev.get('zone')}:{ev.get('subject')}")
+
+        def gated_source(target: StreamTarget, stop_event: threading.Event):
+            events.append(f"start:{target.zone}")
+            yield tone(0.6, 0.2)
+            if target.zone == "old-zone":
+                started_old.set()
+                # Ignore cancellation until explicitly released to simulate a slow RTSP exit.
+                release_old.wait(5.0)
+            else:
+                started_new.set()
+                stop_event.wait(5.0)
+
+        sup = StreamSupervisor(
+            CAL, store, FakeEngine(),
+            attest=Attest(fake.url, StaticToken("producer-token")),
+            min_emit_seconds=0.5, emit_interval_seconds=0.5,
+            chunk_source=gated_source, emit=record_emit,
+            join_timeout=0.1,
+        )
+        t_old = StreamTarget("cam-1", "old-zone", "rtsp://example.invalid/old", integration_id="int-a")
+        t_new = StreamTarget("cam-1", "new-zone", "rtsp://example.invalid/new", integration_id="int-a")
+
+        sup.reconcile([t_old])
+        assert started_old.wait(2.0)
+
+        # Trigger replacement while old worker refuses to exit yet: must DEFER replacement.
+        sup.reconcile([t_new])
+        assert sup.active_camera_ids() == []
+        assert sup.retiring_camera_ids() == ["int-a/cam-1"]
+        assert "start:new-zone" not in events
+
+        # Release old worker so it retires, then next reconcile starts replacement strictly AFTER retirement.
+        release_old.set()
+        sup.reconcile([t_new])
+        assert started_new.wait(2.0)
+        assert sup.active_camera_ids() == ["int-a/cam-1"]
+        assert sup.retiring_camera_ids() == []
+        assert events.index("retired:old-zone:voice/int-a/cam-1/1/1") < events.index("start:new-zone")
+
+        sup.stop(timeout=2.0)
+        assert sup.retiring_camera_ids() == []
+    finally:
+        release_old.set()
+        fake.close()
+
+
+def test_stream_supervisor_stop_joins_retiring_worker(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        started = threading.Event()
+        release = threading.Event()
+
+        def gated_source(target: StreamTarget, stop_event: threading.Event):
+            yield tone(0.6, 0.2)
+            started.set()
+            release.wait(5.0)
+
+        sup = StreamSupervisor(
+            CAL, store, FakeEngine(),
+            attest=Attest(fake.url, StaticToken("producer-token")),
+            min_emit_seconds=0.5, emit_interval_seconds=0.5,
+            chunk_source=gated_source, join_timeout=0.05,
+        )
+        sup.reconcile([StreamTarget("cam-1", "z", "rtsp://example.invalid/1", integration_id="int-a")])
+        assert started.wait(2.0)
+
+        # Move worker into retiring state (still blocked).
+        sup.reconcile([])
+        assert sup.retiring_camera_ids() == ["int-a/cam-1"]
+
+        # Release shortly after stop() starts and verify stop() waits for retiring worker to exit.
+        threading.Timer(0.15, release.set).start()
+        sup.stop(timeout=2.0)
+        assert sup.retiring_camera_ids() == []
+        assert any(p == "/v1/retirements" and b["subject"] == "voice/int-a/cam-1/1/1" for p, b, _ in fake.requests)
+    finally:
+        release.set()
+        fake.close()
+
+
 def test_stream_supervisor_retires_on_disconnect_before_reconnect(tmp_path):
     fake = FakeAttest()
     try:

@@ -312,6 +312,7 @@ class StreamSupervisor:
         sync_interval_seconds: float = 30.0,
         initial_backoff: float = 1.0,
         max_backoff: float = 30.0,
+        join_timeout: float = 12.0,
         chunk_source: ChunkSource | None = None,
     ):
         self.cal = cal
@@ -329,12 +330,14 @@ class StreamSupervisor:
         self.sync_interval_seconds = sync_interval_seconds
         self.initial_backoff = initial_backoff
         self.max_backoff = max_backoff
+        self.join_timeout = join_timeout
         self.chunk_source = chunk_source or _default_chunk_source
 
         self._reconcile_lock = threading.Lock()
         self._mu = threading.Lock()
         self._next_gen = 0
         self._workers: dict[str, _Worker] = {}
+        self._retiring: dict[str, list[_Worker]] = {}
         self._stop_event = threading.Event()
         self._sync_thread: threading.Thread | None = None
 
@@ -342,10 +345,13 @@ class StreamSupervisor:
         with self._mu:
             return sorted(self._workers.keys())
 
+    def retiring_camera_ids(self) -> list[str]:
+        with self._mu:
+            return sorted(k for k, ws in self._retiring.items() if any(w.thread.is_alive() for w in ws))
+
     def reconcile(self, targets: list[StreamTarget]) -> None:
         desired: dict[str, StreamTarget] = {t.worker_key: t for t in targets}
         with self._reconcile_lock:
-            to_join: list[_Worker] = []
             with self._mu:
                 if self._stop_event.is_set():
                     return
@@ -353,16 +359,28 @@ class StreamSupervisor:
                     nxt = desired.get(wk)
                     if nxt is None or nxt.fingerprint() != w.target.fingerprint():
                         w.stop_event.set()
-                        to_join.append(w)
+                        self._retiring.setdefault(wk, []).append(w)
                         del self._workers[wk]
-            # Wait for stopped/replaced workers to exit and retire before starting replacements.
-            for w in to_join:
-                w.thread.join(timeout=5.0)
+                retiring_snapshot = [(wk, list(ws)) for wk, ws in self._retiring.items()]
+
+            # Join retiring workers outside self._mu; keep any still-alive worker
+            # tracked so replacement is deferred until retirement actually completes.
+            deadline = time.monotonic() + self.join_timeout
+            still_alive: dict[str, list[_Worker]] = {}
+            for wk, ws in retiring_snapshot:
+                for w in ws:
+                    if w.thread.is_alive():
+                        left = max(0.0, deadline - time.monotonic())
+                        w.thread.join(timeout=left)
+                    if w.thread.is_alive():
+                        still_alive.setdefault(wk, []).append(w)
+
             with self._mu:
+                self._retiring = still_alive
                 if self._stop_event.is_set():
                     return
                 for wk, t in desired.items():
-                    if wk in self._workers:
+                    if wk in self._workers or wk in self._retiring:
                         continue
                     self._next_gen += 1
                     gen = self._next_gen
@@ -460,16 +478,25 @@ class StreamSupervisor:
         while not self._stop_event.wait(self.sync_interval_seconds):
             self.sync_once()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 12.0) -> None:
         self._stop_event.set()
         if self._sync_thread is not None:
             self._sync_thread.join(timeout=timeout)
         with self._mu:
             workers = list(self._workers.values())
+            retiring = [w for ws in self._retiring.values() for w in ws]
             self._workers.clear()
-        for w in workers:
+        all_workers = workers + retiring
+        for w in all_workers:
             w.stop_event.set()
         deadline = time.monotonic() + timeout
-        for w in workers:
-            left = max(0.0, deadline - time.monotonic())
-            w.thread.join(timeout=left)
+        for w in all_workers:
+            if w.thread.is_alive():
+                left = max(0.0, deadline - time.monotonic())
+                w.thread.join(timeout=left)
+        with self._mu:
+            remaining: dict[str, list[_Worker]] = {}
+            for w in all_workers:
+                if w.thread.is_alive():
+                    remaining.setdefault(w.target.worker_key, []).append(w)
+            self._retiring = remaining
