@@ -37,6 +37,38 @@ def test_enroll_refusals_and_atomic_store_modes(tmp_path):
     assert fp is not None and fp.sample_count == 2 and fp.model == "fake-face"
 
 
+def test_store_ignores_existing_tmp_and_serializes_concurrent_processes(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+
+    # Pre-existing world-readable faceprints.tmp must never become faceprints.json.
+    stale_tmp = tmp_path / "faceprints.tmp"
+    stale_tmp.write_text("{}")
+    os.chmod(stale_tmp, 0o644)
+
+    store = Store(tmp_path)
+    store.put("seed", np.array([1.0, 0.0, 0.0], np.float32), "m1")
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+
+    # Concurrent multi-process puts must preserve every identity without lost updates.
+    ids = [f"user-{i}" for i in range(12)]
+    with ProcessPoolExecutor(max_workers=4) as ex:
+        list(ex.map(_store_put_worker, [(str(tmp_path), uid) for uid in ids]))
+    stored_ids = {p.identity for p in store.all()}
+    assert {"seed", *ids}.issubset(stored_ids)
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+
+
+def _store_put_worker(args: tuple[str, str]) -> None:
+    data_dir, uid = args
+    Store(data_dir).put(uid, np.array([0.0, 1.0, 0.0], np.float32), "m1")
+
+
+def test_face_processor_rejects_mismatched_active_and_calibration_models(tmp_path):
+    store = Store(tmp_path)
+    with pytest.raises(ValueError, match="does not match active embedding model"):
+        FaceProcessor(FakeFaceEngine([]), store, CAL, active_model="other-model")
+
+
 def test_process_snapshot_end_to_end(tmp_path):
     fake = FakeAttest()
     try:

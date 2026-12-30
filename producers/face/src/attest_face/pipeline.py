@@ -41,15 +41,19 @@ def score_all(
     face_px: float,
     prints: Sequence[Faceprint],
     cal: Calibration,
+    *,
+    active_model: str = "",
 ) -> dict[str, tuple[float, float]]:
     """identity -> (cosine score, calibrated size-shrunk LLR).
 
-    Skips faceprints created with a different embedding model.
+    Skips faceprints created with a different embedding model than the active
+    embedding model (or calibration model when ``active_model`` is unset).
     """
+    expected_model = active_model or cal.model
     norm_e = float(np.linalg.norm(emb)) + 1e-9
     out: dict[str, tuple[float, float]] = {}
     for p in prints:
-        if cal.model and p.model != cal.model:
+        if expected_model and p.model != expected_model:
             continue
         score = float(np.dot(emb, p.embedding) / (norm_e * (float(np.linalg.norm(p.embedding)) + 1e-9)))
         if math.isnan(score) or math.isinf(score):
@@ -120,13 +124,19 @@ class FaceProcessor:
         store: Store,
         cal: Calibration,
         *,
+        active_model: str = "",
         attest: Attest | None = None,
         ttl: float = 30.0,
         min_score: float = 0.6,
     ):
+        if active_model and cal.model and cal.model != active_model:
+            raise ValueError(
+                f"calibration model {cal.model!r} does not match active embedding model {active_model!r}"
+            )
         self.engine = engine
         self.store = store
         self.cal = cal
+        self.active_model = active_model
         self.attest = attest
         self.ttl = ttl
         self.min_score = min_score
@@ -153,7 +163,7 @@ class FaceProcessor:
         posted = 0
         for idx, det in enumerate(dets):
             emb = self.engine.embed(img, det)
-            scored = score_all(emb, det.min_side, prints, self.cal)
+            scored = score_all(emb, det.min_side, prints, self.cal, active_model=self.active_model)
             key = f"face/{camera_id}/{event_id}/{idx}"
             payload = evidence_payload(
                 key,

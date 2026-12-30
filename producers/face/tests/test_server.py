@@ -141,3 +141,75 @@ def test_allowlisted_snapshot_source_blocks_redirects_and_oversize():
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_trigger_server_drains_in_flight_request_before_shutdown(tmp_path):
+    fake = FakeAttest()
+    store = Store(tmp_path)
+    in_flight = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    class GatedEngine(FakeFaceEngine):
+        def detect(self, image, *, score_threshold=0.6):
+            in_flight.set()
+            release.wait(5.0)
+            return super().detect(image, score_threshold=score_threshold)
+
+    snaps = FakeSnapshotSource({"cam-living": make_jpeg()})
+    proc = FaceProcessor(GatedEngine([make_det()]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+    svc = TriggerService(proc, snaps, trigger_token="trig-secret", camera_zones={"cam-living": "living-room"})
+
+    port = _free_port()
+    stop = threading.Event()
+    serve_done = threading.Event()
+
+    def run_serve():
+        serve(svc, f"127.0.0.1:{port}", stop_event=stop, drain_timeout=3.0)
+        serve_done.set()
+
+    th = threading.Thread(target=run_serve, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                with urllib.request.urlopen(f"{base}/healthz", timeout=1) as r:
+                    assert r.status == 204
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+        client_status: list[int] = []
+
+        def send_req():
+            req = urllib.request.Request(
+                f"{base}/trigger",
+                data=json.dumps({"cameraId": "cam-living", "eventId": "drain-1"}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer trig-secret"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                client_status.append(r.status)
+            completed.set()
+
+        req_th = threading.Thread(target=send_req)
+        req_th.start()
+        assert in_flight.wait(2.0)
+
+        # Trigger shutdown while inference is still running: serve() MUST wait.
+        stop.set()
+        assert not serve_done.wait(0.25), "serve() returned while trigger request was still in flight"
+
+        release.set()
+        assert completed.wait(2.0)
+        assert serve_done.wait(2.0)
+        req_th.join(timeout=2.0)
+        assert client_status == [200]
+    finally:
+        release.set()
+        stop.set()
+        fake.close()

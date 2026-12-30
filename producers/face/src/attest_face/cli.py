@@ -48,13 +48,14 @@ def cmd_forget(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_run(cfg: Config, a: argparse.Namespace) -> int:
+    from .models import EMBEDDING_MODEL
     from .pipeline import FaceProcessor
     from .store import Store
 
     attest = None if a.dry_run else cfg.attest()
     proc = FaceProcessor(
         _models(cfg), Store(cfg.data_dir), cfg.load_calibration(),
-        attest=attest, ttl=cfg.ttl_seconds, min_score=cfg.min_score,
+        active_model=EMBEDDING_MODEL, attest=attest, ttl=cfg.ttl_seconds, min_score=cfg.min_score,
     )
     res = proc.process_snapshot(a.camera, a.zone, a.event, Path(a.image).read_bytes())
     print(json.dumps(res.to_json()))
@@ -62,6 +63,7 @@ def cmd_run(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
+    from .models import EMBEDDING_MODEL
     from .pipeline import FaceProcessor
     from .server import TriggerService, serve
     from .snapshot import AllowlistedSnapshotSource
@@ -74,7 +76,7 @@ def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
 
     proc = FaceProcessor(
         _models(cfg), Store(cfg.data_dir), cfg.load_calibration(),
-        attest=cfg.attest(), ttl=cfg.ttl_seconds, min_score=cfg.min_score,
+        active_model=EMBEDDING_MODEL, attest=cfg.attest(), ttl=cfg.ttl_seconds, min_score=cfg.min_score,
     )
     snapshots = AllowlistedSnapshotSource(cfg.cameras)
     svc = TriggerService(

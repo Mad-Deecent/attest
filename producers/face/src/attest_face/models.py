@@ -132,10 +132,10 @@ def decode_yunet_outputs(
 
 
 class Models:
-    def __init__(self, models_dir: str | Path, *, threads: int = 2, max_det_side: int = 640):
+    def __init__(self, models_dir: str | Path, *, threads: int = 2, det_size: tuple[int, int] = (640, 640)):
         self.dir = Path(models_dir).expanduser()
         self.threads = threads
-        self.max_det_side = max_det_side
+        self.det_size = det_size
         self._det: Any = None
         self._rec: Any = None
 
@@ -153,19 +153,27 @@ class Models:
         opts.inter_op_num_threads = 1
         return ort.InferenceSession(self._path(name), sess_options=opts, providers=["CPUExecutionProvider"])
 
+    def _detector_input_size(self) -> tuple[int, int]:
+        shape = self._det.get_inputs()[0].shape
+        if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
+            return int(shape[3]), int(shape[2])  # (width, height)
+        return self.det_size
+
     def detect(self, image: Image.Image, *, score_threshold: float = 0.6) -> list[FaceDetection]:
         if self._det is None:
             self._det = self._session(DETECTOR_FILE)
         rgb = image.convert("RGB")
         orig_w, orig_h = rgb.size
-        scale = min(1.0, self.max_det_side / max(orig_w, orig_h))
-        new_w = max(32, int(round(orig_w * scale)))
-        new_h = max(32, int(round(orig_h * scale)))
-        pad_w = ((new_w + 31) // 32) * 32
-        pad_h = ((new_h + 31) // 32) * 32
+        target_w, target_h = self._detector_input_size()
+
+        # Letterbox/pad to the ONNX model's fixed spatial dimensions (e.g. 640x640)
+        # while preserving aspect ratio.
+        scale = min(target_w / orig_w, target_h / orig_h)
+        new_w = max(1, min(target_w, int(round(orig_w * scale))))
+        new_h = max(1, min(target_h, int(round(orig_h * scale))))
 
         resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        canvas = Image.new("RGB", (pad_w, pad_h), (0, 0, 0))
+        canvas = Image.new("RGB", (target_w, target_h), (0, 0, 0))
         canvas.paste(resized, (0, 0))
         bgr = np.asarray(canvas, dtype=np.float32)[:, :, ::-1]
         inp = np.ascontiguousarray(bgr.transpose(2, 0, 1)[None, :, :, :])
@@ -174,17 +182,28 @@ class Models:
         out_names = [o.name for o in self._det.get_outputs()]
         raw = self._det.run(out_names, {in_name: inp})
         outputs = dict(zip(out_names, raw))
-        return decode_yunet_outputs(
-            outputs, pad_w, pad_h, orig_w / new_w, orig_h / new_h,
+        dets = decode_yunet_outputs(
+            outputs, target_w, target_h, orig_w / new_w, orig_h / new_h,
             score_threshold=score_threshold,
         )
+        clamped: list[FaceDetection] = []
+        for d in dets:
+            x1 = max(0.0, min(float(orig_w), d.bbox[0]))
+            y1 = max(0.0, min(float(orig_h), d.bbox[1]))
+            x2 = max(0.0, min(float(orig_w), d.bbox[0] + d.bbox[2]))
+            y2 = max(0.0, min(float(orig_h), d.bbox[1] + d.bbox[3]))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            clamped.append(FaceDetection((x1, y1, x2 - x1, y2 - y1), d.score, d.landmarks))
+        return clamped
 
     def embed(self, image: Image.Image, detection: FaceDetection) -> np.ndarray:
         if self._rec is None:
             self._rec = self._session(RECOGNIZER_FILE)
+        # OpenCV FaceRecognizerSF passes swapRB=true on BGR input, so the ONNX
+        # model expects RGB channel order in [0, 255]. align_face_112 returns RGB.
         aligned_rgb = align_face_112(image, detection.landmarks)
-        bgr = aligned_rgb[:, :, ::-1].astype(np.float32)
-        inp = np.ascontiguousarray(bgr.transpose(2, 0, 1)[None, :, :, :])
+        inp = np.ascontiguousarray(aligned_rgb.astype(np.float32).transpose(2, 0, 1)[None, :, :, :])
         in_name = self._rec.get_inputs()[0].name
         vec = np.asarray(self._rec.run(None, {in_name: inp})[0], dtype=np.float32).reshape(-1)
         return vec / (float(np.linalg.norm(vec)) + 1e-9)

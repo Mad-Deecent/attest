@@ -118,16 +118,83 @@ def make_handler(svc: TriggerService) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(svc: TriggerService, listen: str, stop_event: threading.Event | None = None) -> None:
+class DrainingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that tracks accepted requests and drains them on shutdown."""
+
+    daemon_threads = False
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], *, request_timeout: float = 30.0):
+        self._drain_lock = threading.Lock()
+        self._drain_cond = threading.Condition(self._drain_lock)
+        self._draining = False
+        self._in_flight = 0
+        self._request_timeout = request_timeout
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._drain_lock:
+            if self._draining:
+                self.shutdown_request(request)
+                return
+            self._in_flight += 1
+        try:
+            request.settimeout(self._request_timeout)
+        except OSError:
+            pass
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._drain_lock:
+                self._in_flight -= 1
+                if self._in_flight == 0:
+                    self._drain_cond.notify_all()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._drain_lock:
+                self._in_flight -= 1
+                if self._in_flight == 0:
+                    self._drain_cond.notify_all()
+
+    def begin_drain(self) -> None:
+        with self._drain_lock:
+            self._draining = True
+
+    def wait_drained(self, timeout: float = 15.0) -> bool:
+        import time
+
+        deadline = time.monotonic() + timeout
+        with self._drain_cond:
+            while self._in_flight > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._drain_cond.wait(timeout=left)
+            return True
+
+
+def serve(
+    svc: TriggerService,
+    listen: str,
+    stop_event: threading.Event | None = None,
+    *,
+    drain_timeout: float = 15.0,
+) -> None:
     host, _, port = listen.rpartition(":")
-    httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_handler(svc))
+    httpd = DrainingHTTPServer((host or "127.0.0.1", int(port)), make_handler(svc))
     log.info("attest-face trigger server listening on http://%s:%s/trigger", host or "127.0.0.1", port)
     if stop_event is not None:
         def _watch_stop() -> None:
             stop_event.wait()
+            httpd.begin_drain()
             httpd.shutdown()
         threading.Thread(target=_watch_stop, name="face-shutdown", daemon=True).start()
     try:
         httpd.serve_forever()
     finally:
+        httpd.begin_drain()
+        httpd.wait_drained(timeout=drain_timeout)
         httpd.server_close()
