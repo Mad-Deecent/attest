@@ -62,12 +62,14 @@ type integrationView struct {
 	Aliases                 []integration.SourceAlias    `json:"aliases,omitempty"`
 	Discovery               *integration.DiscoveryStatus `json:"discovery,omitempty"`
 	Stream                  *integration.StreamStatus    `json:"stream,omitempty"`
+	StreamResolveSupported  bool                         `json:"streamResolveSupported,omitempty"`
 	CreatedAt               time.Time                    `json:"createdAt"`
 	UpdatedAt               time.Time                    `json:"updatedAt"`
 }
 
 func (s *Server) toIntegrationView(ig integration.Integration) integrationView {
 	_, streamSupported := s.streamWatcherFor(ig.Kind)
+	_, streamResolveSupported := s.streamResolverFor(ig.Kind)
 	var streamStatus *integration.StreamStatus
 	if s.streams != nil {
 		streamStatus = s.streams.status(ig.ID, streamSupported)
@@ -94,6 +96,7 @@ func (s *Server) toIntegrationView(ig integration.Integration) integrationView {
 		Aliases:                 ig.Aliases,
 		Discovery:               s.discovery.Status(ig.ID),
 		Stream:                  streamStatus,
+		StreamResolveSupported:  streamResolveSupported,
 		CreatedAt:               ig.CreatedAt,
 		UpdatedAt:               ig.UpdatedAt,
 	}
@@ -197,6 +200,14 @@ func (s *Server) createIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	}
 	if in.Kind == "" {
 		in.Kind = integration.KindCustom
+	}
+	if err := validateDevicesAudioStreams(in.Devices); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateCamerasAudioStreams(in.Cameras); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	ig := integration.Integration{
 		ID:               in.ID,
@@ -340,6 +351,9 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 			cur.WebhookSecret = sealed
 		}
 		if body.Devices != nil {
+			if err := validateDevicesAudioStreams(body.Devices); err != nil {
+				return err
+			}
 			cur.Devices = body.Devices
 			integration.SyncCamerasFromDevices(cur)
 		}
@@ -353,6 +367,7 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	if !ok {
 		return
 	}
+	s.voiceCache.deleteIntegration(ig.ID)
 	s.discovery.Reconcile(ig)
 	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))
@@ -377,6 +392,7 @@ func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	if !ok {
 		return
 	}
+	s.voiceCache.deleteIntegration(id)
 	s.discovery.Delete(id)
 	s.reconcileStreams()
 	w.WriteHeader(http.StatusNoContent)
@@ -418,6 +434,7 @@ func (s *Server) shadowIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 	if !ok {
 		return
 	}
+	s.voiceCache.deleteIntegration(id)
 	reply(w, http.StatusOK, s.toIntegrationView(updated))
 }
 
@@ -584,6 +601,9 @@ func (s *Server) setIntegrationDevices(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
+		if err := validateDevicesAudioStreams(body.Devices); err != nil {
+			return err
+		}
 		cur.Devices = body.Devices
 		if body.IgnoredDeviceIDs != nil {
 			cur.IgnoredDeviceIDs = dedupeStrings(body.IgnoredDeviceIDs)
@@ -594,6 +614,7 @@ func (s *Server) setIntegrationDevices(w http.ResponseWriter, r *http.Request, _
 	if !ok {
 		return
 	}
+	s.voiceCache.deleteIntegration(ig.ID)
 	s.discovery.Reconcile(ig)
 	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))
@@ -607,6 +628,9 @@ func (s *Server) setIntegrationCameras(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
+		if err := validateCamerasAudioStreams(body.Cameras); err != nil {
+			return err
+		}
 		cur.Cameras = body.Cameras
 		integration.SyncDevicesFromCameras(cur)
 		return nil
@@ -614,6 +638,7 @@ func (s *Server) setIntegrationCameras(w http.ResponseWriter, r *http.Request, _
 	if !ok {
 		return
 	}
+	s.voiceCache.deleteIntegration(ig.ID)
 	s.discovery.Reconcile(ig)
 	s.reconcileStreams()
 	reply(w, http.StatusOK, s.toIntegrationView(ig))

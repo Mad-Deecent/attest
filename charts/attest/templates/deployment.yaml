@@ -129,7 +129,7 @@ spec:
             {{- with .Values.attest.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.ory.bundled.enabled .Values.attest.secrets.existingSecret .Values.extraEnv }}
+          {{- if or .Values.ory.bundled.enabled .Values.attest.secrets.existingSecret .Values.enroll.voiceUrl .Values.enroll.voiceProducer .Values.extraEnv }}
           env:
             {{- if .Values.attest.secrets.existingSecret }}
             - name: ATTEST_SECRETS_KEY
@@ -137,6 +137,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.attest.secrets.existingSecret }}
                   key: {{ default "secretsKey" .Values.attest.secrets.key }}
+            {{- end }}
+            {{- if .Values.enroll.voiceUrl }}
+            - name: ATTEST_ENROLL_VOICE_URL
+              value: {{ .Values.enroll.voiceUrl | quote }}
+            {{- end }}
+            {{- if .Values.enroll.voiceProducer }}
+            - name: ATTEST_ENROLL_VOICE_PRODUCER
+              value: {{ .Values.enroll.voiceProducer | quote }}
             {{- end }}
             {{- if .Values.ory.bundled.enabled }}
             - name: ATTEST_ORY_HYDRA_PUBLIC_URL

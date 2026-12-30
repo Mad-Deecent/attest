@@ -224,6 +224,17 @@ const server = https.createServer(
       res.end(JSON.stringify(sensors));
       return;
     }
+    const rtspMatch = /^\/proxy\/protect\/integration\/v1\/cameras\/([^/]+)\/rtsps-stream$/.exec(url);
+    if (rtspMatch && cameras.some((c) => c.id === decodeURIComponent(rtspMatch[1]))) {
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        high: 'rtsps://127.0.0.1:7441/mock-high-secret',
+        medium: 'rtsps://127.0.0.1:7441/mock-med-secret',
+        low: null,
+        package: null,
+      }));
+      return;
+    }
     res.writeHead(404);
     res.end(JSON.stringify({ error: 'not found' }));
   },

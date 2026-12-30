@@ -15,6 +15,15 @@ from .models import DiarizationParams
 DEFAULT_CALIBRATION = "demo-eres2net-librispeech-v1"
 
 
+@dataclass(frozen=True)
+class StreamConfig:
+    camera_id: str
+    zone: str
+    url: str
+    allow_self_signed_tls: bool = False
+    integration_id: str = ""
+
+
 @dataclass
 class Config:
     attest_url: str = "http://localhost:8420"
@@ -33,6 +42,13 @@ class Config:
     cors_origin: str = ""
     max_body_bytes: int = 20 * 1024 * 1024
     guard: dict[str, float] = field(default_factory=dict)  # guard_short_islands kwargs
+    streams: list[StreamConfig] = field(default_factory=list)
+    sync_streams: bool = False
+    sync_interval_seconds: float = 30.0
+    silence_retire_seconds: float = 8.0
+    emit_interval_seconds: float = 1.5
+    min_emit_seconds: float = 0.8
+    max_utterance_seconds: float = 60.0
 
     @staticmethod
     def load(path: str | Path | None) -> "Config":
@@ -43,6 +59,16 @@ class Config:
         diar = d.get("diarization", {})
         enroll = d.get("enroll", {})
         base = Config()
+        streams = [
+            StreamConfig(
+                camera_id=str(s["cameraId"]),
+                zone=str(s["zone"]),
+                url=str(s["url"]),
+                allow_self_signed_tls=bool(s.get("allowSelfSignedTls", False)),
+                integration_id=str(s.get("integrationId", "")),
+            )
+            for s in d.get("streams", [])
+        ]
         return Config(
             attest_url=a.get("url", base.attest_url),
             token=a.get("token", ""),
@@ -67,6 +93,13 @@ class Config:
             guard={k: float(d.get("guard", {})[j]) for j, k in
                    (("maxSeconds", "max_seconds"), ("minReferenceSeconds", "min_reference"), ("minLLR", "min_llr"))
                    if j in d.get("guard", {})},
+            streams=streams,
+            sync_streams=bool(d.get("syncStreams", base.sync_streams)),
+            sync_interval_seconds=float(d.get("syncIntervalSeconds", base.sync_interval_seconds)),
+            silence_retire_seconds=float(d.get("silenceRetireSeconds", base.silence_retire_seconds)),
+            emit_interval_seconds=float(d.get("emitIntervalSeconds", base.emit_interval_seconds)),
+            min_emit_seconds=float(d.get("minEmitSeconds", base.min_emit_seconds)),
+            max_utterance_seconds=float(d.get("maxUtteranceSeconds", base.max_utterance_seconds)),
         )
 
     def load_calibration(self) -> calibration.Calibration:

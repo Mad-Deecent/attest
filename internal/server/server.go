@@ -159,6 +159,7 @@ type Server struct {
 	discovery         *integration.DiscoveryTracker
 	discoveryInterval time.Duration
 	streams           *streamManager
+	voiceCache        *voiceStreamCache
 	dirTracker        *directoryTracker
 	secrets           *secretbox.Box
 	rbac              *decision.RBAC
@@ -240,6 +241,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		connectors:        connectors,
 		discovery:         integration.NewDiscoveryTracker(),
 		discoveryInterval: discInterval,
+		voiceCache:        newVoiceStreamCache(),
 		dirTracker:        newDirectoryTracker(),
 		secrets:           box,
 		rbac:              decision.NewRBAC(seedRoles),
@@ -304,6 +306,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/enrollment-tickets/redeem", s.as(KindProducer, s.redeemTicket))
 	mux.HandleFunc("POST /v1/voice-deletion-tickets/redeem", s.as(KindProducer, s.redeemDeletionTicket))
+	mux.HandleFunc("GET /v1/producers/voice/streams", s.as(KindProducer, s.listVoiceStreams))
 
 	s.enrollRoutes(mux)
 

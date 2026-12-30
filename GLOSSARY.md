@@ -91,8 +91,12 @@ The wire protocol carrying **Evidence** or erasure hooks between a **Producer** 
 _Avoid_: Pipeline, webhook (when speaking generally)
 
 **Voice Bolt-on**:
-Routing live camera audio streams (`RTSPS` or `go2rtc`) from a connected **Integration** into an external voice **Producer** to add speaker attribution and a second independent modality.
+Routing live camera audio streams (`RTSPS` or `go2rtc`) from a connected **Integration** into an external voice **Producer** to add speaker attribution and a second independent modality. Resolved stream tokens stay strictly off browser APIs and out of `attest.json`.
 _Avoid_: Built-in microphone, audio recording
+
+**Stream Resolver**:
+An optional **Connector** capability (`StreamResolver`) that resolves a camera's live audio stream URL on demand using the integration's stored **Secret Envelope**, exposing it only to authenticated voice **Producers** via `GET /v1/producers/voice/streams` for `ModeActive` integrations.
+_Avoid_: Stream proxy, RTSP relay
 
 **Shadow Mode**:
 An observe-only registration state where incoming **Evidence** is validated and tracked for schema and calibration drift without affecting live **Beliefs**, zone reachability, or **Decisions**.

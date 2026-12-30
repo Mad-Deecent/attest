@@ -13,11 +13,14 @@ audio ─► VAD ─► diarization ─► short-island guard ─┬─► per-s
                                                    └─► ASR word timings ─► word→speaker attribution ─► utterance stream (stdout / callback)
 ```
 
-**v0 is offline**: it processes a whole file (a completed session). Steps run
-in audio-time order and evidence is re-sent after each of a speaker's turns,
-as a live producer would, so a streaming front end can replace the file
-reader and offline diarizer without changing what attest or downstream see.
-Streaming is not implemented.
+**Live Voice Bolt-on (`watch` / `serve --watch`)** reads camera audio streams
+(`rtsp://` or `rtsps://`, e.g. from UniFi Protect or `go2rtc`) via PyAV, runs
+Silero VAD + ERes2Net speaker verification against live `voiceprints.json`
+without restart, posts calibrated `POST /v1/evidence` (`modality: "voice"`),
+and retires subjects on silence or shutdown. Pass `--sync-from-attest` (or set
+`"syncStreams": true`) to pull enabled `ModeActive` camera streams from
+`GET /v1/producers/voice/streams` automatically. Offline session processing
+(`run`) remains available for batch files and diarized transcripts.
 
 ## Stack
 

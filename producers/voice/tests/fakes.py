@@ -51,9 +51,10 @@ class FakeAttest:
     and ``delete_reply`` override the two redeem routes' answers."""
 
     def __init__(self, tickets: dict[str, str] | None = None, token: str = "producer-token",
-                 deletions: dict[str, str] | None = None):
+                 deletions: dict[str, str] | None = None, streams: list[dict[str, Any]] | None = None):
         self.tickets = dict(tickets or {})
         self.deletions = dict(deletions or {})
+        self.streams: list[dict[str, Any]] = list(streams or [])
         self.token = token
         self.redeem_reply: tuple[int, bytes] | None = None
         self.delete_reply: tuple[int, bytes] | None = None
@@ -63,6 +64,15 @@ class FakeAttest:
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a: Any) -> None:
                 pass
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                fake.requests.append((self.path, {}, auth))
+                if auth != f"Bearer {fake.token}":
+                    return self._send(401, {"error": "unauthenticated"})
+                if self.path == "/v1/producers/voice/streams":
+                    return self._send(200, {"streams": list(fake.streams), "unresolved": 0})
+                self._send(404, {"error": "not found"})
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

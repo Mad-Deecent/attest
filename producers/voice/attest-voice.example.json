@@ -26,5 +26,12 @@
     "corsOrigin": "http://localhost:5173",
     "minVoicedSeconds": 15,
     "maxBodyBytes": 20971520
-  }
+  },
+  "syncStreams": false,
+  "syncIntervalSeconds": 30,
+  "silenceRetireSeconds": 8,
+  "emitIntervalSeconds": 1.5,
+  "minEmitSeconds": 0.8,
+  "maxUtteranceSeconds": 60,
+  "streams": []
 }

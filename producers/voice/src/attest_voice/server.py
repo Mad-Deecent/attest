@@ -91,7 +91,8 @@ def takes(content_type: str, body: bytes) -> list[bytes]:
 
 class EnrollService:
     def __init__(self, attest: Attest, engine: EnrollEngine, store: Store, *, model: str,
-                 min_seconds: float, cors_origin: str = "", max_body: int = 20 * 1024 * 1024, max_audio_seconds: float = 120):
+                 min_seconds: float, cors_origin: str = "", max_body: int = 20 * 1024 * 1024,
+                 max_audio_seconds: float = 120, lock: threading.Lock | None = None):
         self.attest = attest
         self.engine = engine
         self.store = store
@@ -100,8 +101,8 @@ class EnrollService:
         self.cors_origin = cors_origin
         self.max_body = max_body
         self.max_audio_seconds = max_audio_seconds
-        # One model instance is not safe for concurrent use; enrollment is rare.
-        self._lock = threading.Lock()
+        # One model instance is not safe for concurrent use; share lock with StreamSupervisor when both run.
+        self._lock = lock if lock is not None else threading.Lock()
 
     def requirements(self) -> dict[str, Any]:
         return {"minVoicedSeconds": self.min_seconds, "maxSeconds": self.max_audio_seconds}
@@ -219,6 +220,8 @@ def make_handler(svc: EnrollService) -> type[BaseHTTPRequestHandler]:
             return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
 
         def do_GET(self) -> None:
+            if self.path == "/healthz":
+                return self._reply(204, None)
             if self.path != "/enroll":
                 return self._reply(404, {"error": "not found"})
             self._reply(200, svc.requirements())

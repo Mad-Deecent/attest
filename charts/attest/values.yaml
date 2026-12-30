@@ -78,6 +78,11 @@ attest:
     key: secretsKey
   extraArgs: []
 
+# Optional self-service voice enrollment wiring (points browsers to attest-voice /enroll).
+enroll:
+  voiceUrl: ""
+  voiceProducer: ""
+
 extraEnv: []
 extraVolumes: []
 extraVolumeMounts: []
