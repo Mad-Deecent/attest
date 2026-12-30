@@ -446,21 +446,33 @@ func (l *live) policyRoles(idClaims map[string]any, accessToken string) []string
 	return l.filterPolicyRoles(l.providerRoles(idClaims, accessToken))
 }
 
+// providerRolesPresent returns the roles from the ID token or access token
+// claim path, and whether the claim was present (even as an empty list).
+func (l *live) providerRolesPresent(idClaims map[string]any, accessToken string) ([]string, bool) {
+	path := l.oidc.cfg.RolesClaim
+	if _, ok := claimAt(idClaims, path); ok {
+		return rolesAt(idClaims, path), true
+	}
+	accessClaims := unverifiedClaims(accessToken)
+	if _, ok := claimAt(accessClaims, path); ok {
+		return rolesAt(accessClaims, path), true
+	}
+	return nil, false
+}
+
 // providerRoles is every role the provider gave the person signing in, from
 // the ID token's roles claim or, failing that, the access token's.
 func (l *live) providerRoles(idClaims map[string]any, accessToken string) []string {
-	path := l.oidc.cfg.RolesClaim
-	if _, ok := claimAt(idClaims, path); !ok {
-		idClaims = unverifiedClaims(accessToken)
-	}
-	return rolesAt(idClaims, path)
+	roles, _ := l.providerRolesPresent(idClaims, accessToken)
+	return roles
 }
 
-// resolvedProviderRoles reads roles from tokens first, and when empty falls
-// back to Ory Kratos Admin metadata_public.groups if configured. Any Kratos
-// lookup failure logs and fails closed (returns nil).
+// resolvedProviderRoles reads roles from tokens first. An explicit claim (even
+// an empty list) is authoritative. Only when the claim is absent from both
+// tokens does it fall back to Ory Kratos Admin metadata_public.groups, failing
+// closed (returning nil) on any lookup error.
 func (l *live) resolvedProviderRoles(ctx context.Context, subject string, idClaims map[string]any, accessToken string) []string {
-	if roles := l.providerRoles(idClaims, accessToken); len(roles) > 0 {
+	if roles, present := l.providerRolesPresent(idClaims, accessToken); present {
 		return roles
 	}
 	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" || subject == "" {

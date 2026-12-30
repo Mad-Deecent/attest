@@ -40,8 +40,9 @@ type fakeOry struct {
 	clients      map[string]map[string]any
 	codes        map[string]authRequest
 	nextUser     oryUser
-	identities   map[string]map[string]any
-	kratosStatus int
+	identities    map[string]map[string]any
+	kratosStatus  int
+	kratosLookups int
 }
 
 type oryUser struct {
@@ -157,6 +158,7 @@ func (f *fakeOry) listIdentities(w http.ResponseWriter, _ *http.Request) {
 func (f *fakeOry) getIdentity(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.kratosLookups++
 	if f.kratosStatus != http.StatusOK {
 		w.WriteHeader(f.kratosStatus)
 		return
@@ -218,17 +220,25 @@ func (f *fakeOry) token(w http.ResponseWriter, r *http.Request) {
 		"iss": f.pub.URL, "sub": u.sub, "azp": req.client,
 		"exp": now.Add(5 * time.Minute).Unix(),
 	}
-	sign := func(c map[string]any) string {
-		s, err := jwt.Signed(f.signer).Claims(c).Serialize()
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		return s
+	sign := func(c map[string]any) (string, error) {
+		return jwt.Signed(f.signer).Claims(c).Serialize()
+	}
+	accessTok, err := sign(accessClaims)
+	if err != nil {
+		f.t.Errorf("sign access token: %v", err)
+		http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
+		return
+	}
+	idTok, err := sign(idClaims)
+	if err != nil {
+		f.t.Errorf("sign id token: %v", err)
+		http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token": sign(accessClaims),
-		"id_token":     sign(idClaims),
+		"access_token": accessTok,
+		"id_token":     idTok,
 		"token_type":   "Bearer",
 		"expires_in":   300,
 	})
@@ -280,19 +290,36 @@ func TestOryConnectSignInSyncAndRestart(t *testing.T) {
 	}
 	c.do("POST", "/v1/setup/complete", nil, http.StatusOK, nil)
 
-	// 1. Console sign-in via Hydra token carrying groups claim.
-	fo.nextUser = oryUser{sub: "k-admin", name: "Alex Admin", email: "admin@example.com", groups: []string{"attest-admin"}, emitGroups: true}
+	// 1a. Console sign-in via Hydra token carrying groups claim (no Kratos metadata for k-token-only).
+	fo.nextUser = oryUser{sub: "k-token-only", name: "Token Admin", email: "tok@example.com", groups: []string{"attest-admin"}, emitGroups: true}
 	jar, _ := cookiejar.New(nil)
 	browser := &adminBrowser{t: t, c: &http.Client{Jar: jar}, jar: jar, base: c.base}
 	browser.navigate("/console/login?return=/console/connections")
 	if browser.at.Path != "/console/connections" {
-		t.Fatalf("expected admin at /console/connections, got %s", browser.at)
+		t.Fatalf("expected token-only admin at /console/connections, got %s", browser.at)
 	}
 	var sess struct{ CSRF string `json:"csrf"` }
 	browser.api("GET", "/v1/console/session", nil, http.StatusOK, &sess)
 	browser.csrf = sess.CSRF
+	if fo.kratosLookups != 0 {
+		t.Fatalf("expected 0 kratos lookups when token claim present, got %d", fo.kratosLookups)
+	}
 
-	// 2. Console sign-in fallback to Kratos metadata_public.groups when token omits groups.
+	// 1b. Explicit empty or non-admin token groups MUST override Kratos admin metadata with zero lookups.
+	for _, explicitGroups := range [][]string{{}, {"resident"}} {
+		fo.nextUser = oryUser{sub: "k-admin", name: "Alex Admin", email: "admin@example.com", groups: explicitGroups, emitGroups: true}
+		j, _ := cookiejar.New(nil)
+		b := &adminBrowser{t: t, c: &http.Client{Jar: j}, jar: j, base: c.base}
+		b.navigate("/console/login?return=/console/policy")
+		if b.at.Path != "/console/no-access" {
+			t.Fatalf("explicit token groups %v must override kratos admin metadata, got %s", explicitGroups, b.at)
+		}
+		if fo.kratosLookups != 0 {
+			t.Fatalf("explicit token groups %v must not fall back to kratos, got %d lookups", explicitGroups, fo.kratosLookups)
+		}
+	}
+
+	// 2. Console sign-in fallback to Kratos metadata_public.groups when token omits groups claim.
 	fo.nextUser = oryUser{sub: "k-admin", name: "Alex Admin", email: "admin@example.com", emitGroups: false}
 	jar2, _ := cookiejar.New(nil)
 	browser2 := &adminBrowser{t: t, c: &http.Client{Jar: jar2}, jar: jar2, base: c.base}
@@ -300,23 +327,33 @@ func TestOryConnectSignInSyncAndRestart(t *testing.T) {
 	if browser2.at.Path != "/console/policy" {
 		t.Fatalf("expected kratos fallback admin login to succeed, got %s", browser2.at)
 	}
+	if fo.kratosLookups != 1 {
+		t.Fatalf("expected 1 kratos lookup on omitted claim, got %d", fo.kratosLookups)
+	}
 
 	// 3. User with spoofed traits.groups ONLY (no metadata_public.groups) is denied console.
-	fo.nextUser = oryUser{sub: "k-res", name: "Maya Resident", email: "maya@example.com", emitGroups: false}
+	fo.nextUser = oryUser{sub: "k-none", name: "Visitor", email: "visitor@example.com", emitGroups: false}
 	jar3, _ := cookiejar.New(nil)
 	browser3 := &adminBrowser{t: t, c: &http.Client{Jar: jar3}, jar: jar3, base: c.base}
 	browser3.navigate("/console/login?return=/console/policy")
 	if browser3.at.Path != "/console/no-access" {
 		t.Fatalf("expected traits.groups to be ignored for admin login, got %s", browser3.at)
 	}
+	if fo.kratosLookups != 2 {
+		t.Fatalf("expected kratos lookup for k-none, got %d", fo.kratosLookups)
+	}
 
-	// 4. Kratos 500 during fallback fails closed.
+	// 4. Kratos 500 during fallback for k-admin (who normally has admin in Kratos) fails closed.
 	fo.kratosStatus = http.StatusInternalServerError
+	fo.nextUser = oryUser{sub: "k-admin", name: "Alex Admin", email: "admin@example.com", emitGroups: false}
 	jar4, _ := cookiejar.New(nil)
 	browser4 := &adminBrowser{t: t, c: &http.Client{Jar: jar4}, jar: jar4, base: c.base}
 	browser4.navigate("/console/login?return=/console/policy")
 	if browser4.at.Path != "/console/no-access" {
 		t.Fatalf("expected kratos 500 fallback to fail closed, got %s", browser4.at)
+	}
+	if fo.kratosLookups != 3 {
+		t.Fatalf("expected kratos lookup attempt during 500 test, got %d", fo.kratosLookups)
 	}
 	fo.kratosStatus = http.StatusOK
 
@@ -342,17 +379,33 @@ func TestOryConnectSignInSyncAndRestart(t *testing.T) {
 		}
 	}
 
-	// 6. Re-sync revokes removed group from existing linked identity.
+	// 6. Re-sync revokes removed group from existing linked identity while keeping k-admin intact.
 	fo.identities["k-res"]["metadata_public"] = map[string]any{"groups": []string{}}
 	browser.api("POST", "/v1/settings/provider/sync", nil, http.StatusOK, &syncRes)
 	if syncRes.Synced != 2 || syncRes.Linked != 0 || syncRes.RolesUpdated != 1 {
 		t.Fatalf("unexpected re-sync result: %+v", syncRes)
 	}
 	browser.api("GET", "/v1/identities", nil, http.StatusOK, &list)
+	var seenRes, seenAdmin int
 	for _, iv := range list {
-		if iv.Provider != nil && iv.Provider.Subject == "k-res" && len(iv.Roles) != 0 {
-			t.Fatalf("expected revoked group removed on re-sync, got %+v", iv)
+		if iv.Provider == nil {
+			continue
 		}
+		switch iv.Provider.Subject {
+		case "k-res":
+			seenRes++
+			if len(iv.Roles) != 0 {
+				t.Fatalf("expected revoked group removed on re-sync, got %+v", iv)
+			}
+		case "k-admin":
+			seenAdmin++
+			if !slices.Equal(iv.Roles, []string{"resident"}) {
+				t.Fatalf("expected k-admin to retain resident role, got %+v", iv)
+			}
+		}
+	}
+	if seenRes != 1 || seenAdmin != 1 {
+		t.Fatalf("expected exactly 1 linked k-res and 1 linked k-admin, got res=%d admin=%d (%+v)", seenRes, seenAdmin, list)
 	}
 
 	// 7. Token never leaked to logs, data file, or responses.
@@ -374,19 +427,49 @@ func TestOryConnectSignInSyncAndRestart(t *testing.T) {
 }
 
 func TestOrySyncRequiresKratosAdminURL(t *testing.T) {
-	hn := newHarnessWith(t, filepath.Join(t.TempDir(), "attest.json"))
-	hn.call("admin", "POST", "/v1/settings/provider/sync", nil, http.StatusConflict, nil)
+	fo := newFakeOry(t, "")
+	now := time.Now()
+	srv, _ := unconfigured(t, &now)
+	c := openSetup(t, srv)
+	c.do("PUT", "/v1/settings/public-url", map[string]string{"publicUrl": c.base}, http.StatusOK, nil)
+	c.do("POST", "/v1/settings/provider", map[string]any{
+		"kind": "ory",
+		"url":  fo.pub.URL,
+	}, http.StatusOK, nil)
+	c.do("POST", "/v1/setup/complete", nil, http.StatusOK, nil)
+
+	fo.nextUser = oryUser{sub: "k-admin", name: "Alex Admin", email: "admin@example.com", groups: []string{"attest-admin"}, emitGroups: true}
+	jar, _ := cookiejar.New(nil)
+	browser := &adminBrowser{t: t, c: &http.Client{Jar: jar}, jar: jar, base: c.base}
+	browser.navigate("/console/login?return=/console/connections")
+	var sess struct{ CSRF string `json:"csrf"` }
+	browser.api("GET", "/v1/console/session", nil, http.StatusOK, &sess)
+	browser.csrf = sess.CSRF
+	var errResp map[string]string
+	browser.api("POST", "/v1/settings/provider/sync", nil, http.StatusConflict, &errResp)
+	if !strings.Contains(errResp["error"], "Kratos Admin URL") {
+		t.Fatalf("expected Kratos Admin URL conflict message, got %+v", errResp)
+	}
 }
 
 func TestOryKetoEndToEndDecision(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	var lastMethod, lastPath string
+	var lastBody map[string]any
 	status := http.StatusOK
 	body := `{"allowed":true}`
 	ketoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/relation-tuples/check" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
+		mu.Lock()
+		calls++
+		lastMethod = r.Method
+		lastPath = r.URL.Path
+		lastBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		st, b := status, body
+		mu.Unlock()
+		w.WriteHeader(st)
+		_, _ = w.Write([]byte(b))
 	}))
 	defer ketoSrv.Close()
 
@@ -420,21 +503,53 @@ func TestOryKetoEndToEndDecision(t *testing.T) {
 		Candidates: []perception.Candidate{{IdentityID: "ana", LLR: 6}}, Calibration: "v1",
 	}, http.StatusAccepted, nil)
 
+	assertCall := func(wantCount int) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if calls != wantCount {
+			t.Fatalf("expected %d keto calls, got %d", wantCount, calls)
+		}
+		if lastMethod != http.MethodPost || lastPath != "/relation-tuples/check" {
+			t.Fatalf("unexpected keto request %s %s", lastMethod, lastPath)
+		}
+		if lastBody["namespace"] != "vault" || lastBody["object"] != "vault-door" ||
+			lastBody["relation"] != "operator" || lastBody["subject_id"] != "user:ana" {
+			t.Fatalf("unexpected keto body: %+v", lastBody)
+		}
+	}
+
 	var dec decision.Decision
 	hn.call("agent", "POST", "/v1/decisions", map[string]string{"subject": "ana-1", "permission": "vault.unlock"}, http.StatusOK, &dec)
 	if !dec.Granted {
 		t.Fatalf("expected keto allow, got %+v", dec)
 	}
+	assertCall(1)
 
+	mu.Lock()
+	status, body = http.StatusOK, `{"allowed":false}`
+	mu.Unlock()
+	hn.call("agent", "POST", "/v1/decisions", map[string]string{"subject": "ana-1", "permission": "vault.unlock"}, http.StatusOK, &dec)
+	if dec.Granted {
+		t.Fatalf("expected keto 200 allowed=false deny, got %+v", dec)
+	}
+	assertCall(2)
+
+	mu.Lock()
 	status, body = http.StatusForbidden, `{"allowed":false}`
+	mu.Unlock()
 	hn.call("agent", "POST", "/v1/decisions", map[string]string{"subject": "ana-1", "permission": "vault.unlock"}, http.StatusOK, &dec)
 	if dec.Granted {
 		t.Fatalf("expected keto 403 deny, got %+v", dec)
 	}
+	assertCall(3)
 
+	mu.Lock()
 	status, body = http.StatusInternalServerError, `{"error":"boom"}`
+	mu.Unlock()
 	hn.call("agent", "POST", "/v1/decisions", map[string]string{"subject": "ana-1", "permission": "vault.unlock"}, http.StatusOK, &dec)
 	if dec.Granted {
 		t.Fatalf("expected keto 500 fail-closed deny, got %+v", dec)
 	}
+	assertCall(4)
 }
