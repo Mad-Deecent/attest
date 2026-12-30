@@ -140,10 +140,19 @@ func TestOryHydraAdminProvisioningAndTokenScoping(t *testing.T) {
 	if res.KratosAdminURL != kratosSrv.URL || res.RolesClaim != "groups" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	if len(res.Changes) != 3 || res.Changes[0].Object != "client" || res.Changes[0].Action != "created" ||
-		res.Changes[1].Object != "directory" || res.Changes[1].Action != "found" ||
-		res.Changes[2].Object != "role grant" || res.Changes[2].Action != "skipped" {
-		t.Fatalf("unexpected changes: %+v", res.Changes)
+	if len(res.Changes) != 2 || res.Changes[0].Object != "client" || res.Changes[0].Action != "created" ||
+		res.Changes[1].Object != "directory" || res.Changes[1].Action != "found" {
+		t.Fatalf("expected only client + directory changes when Kratos Admin is wired, got %+v", res.Changes)
+	}
+	// When Hydra Admin is used WITHOUT Kratos Admin, warn that the admin role must be granted manually.
+	reqNoKratos := req
+	reqNoKratos.KratosAdminURL = ""
+	resNoKratos, err := Ory{Client: Client}.Connect(t.Context(), reqNoKratos)
+	if err != nil {
+		t.Fatalf("connect without kratos failed: %v", err)
+	}
+	if len(resNoKratos.Changes) != 2 || resNoKratos.Changes[1].Object != "role grant" || resNoKratos.Changes[1].Action != "skipped" {
+		t.Fatalf("expected manual role grant warning without Kratos Admin, got %+v", resNoKratos.Changes)
 	}
 	if discAuth != "" {
 		t.Fatalf("admin token leaked to discovery endpoint: %q", discAuth)

@@ -54,7 +54,7 @@ export async function setupFlow(app) {
 
   const draw = (focus = true) => {
     put(app, view(s));
-    if (s.step === 4) maybeLoadAdminStatus(s, () => draw(false));
+    if (s.step === 3 || s.step === 4) maybeLoadAdminStatus(s, () => draw(false));
     if (focus) /** @type {HTMLElement|null} */ (app.querySelector('h1'))?.focus({ preventScroll: true });
     if (focus && s.step === 1) /** @type {HTMLElement|null} */ (app.querySelector('[data-f="code"]'))?.focus();
   };
@@ -100,7 +100,13 @@ export async function setupFlow(app) {
     try {
       if (step === 1) await openSession(s);
       else if (step === 2) await saveAddress(s);
-      else if (step === 3) await connect(s, draw);
+      else if (step === 3) {
+        if (isBundledReady(s)) {
+          if (await finishBundled(s, draw)) return;
+        } else {
+          await connect(s, draw);
+        }
+      }
       else if (step === 4) await finish(s);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401 && step > 1) {
@@ -160,11 +166,29 @@ async function saveAddress(s) {
   }
 }
 
+const normURL = (/** @type {string|undefined} */ u) => (u || '').trim().replace(/\/+$/, '');
+
+/** @param {SetupState} s */
+function isBundledReady(s) {
+  return s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !!s.settings?.bundledOry;
+}
+
+/** @param {SetupState} s */
+function providerIsBundled(s) {
+  const p = s.settings?.provider;
+  const b = s.settings?.bundledOry;
+  return !!(p && b && p.kind === 'ory' &&
+    normURL(p.issuer) === normURL(b.hydraPublicUrl) &&
+    normURL(p.hydraAdminUrl) === normURL(b.hydraAdminUrl));
+}
+
 /** @param {SetupState} s @param {() => void} redraw */
 async function maybeLoadAdminStatus(s, redraw) {
-  const p = s.settings?.provider;
-  if (!p || p.kind !== 'ory' || !p.kratosAdminUrl) return;
-  const key = `${p.issuer}|${p.kratosAdminUrl}`;
+  const kratosURL = s.settings?.provider?.kind === 'ory' && s.settings?.provider?.kratosAdminUrl
+    ? s.settings.provider.kratosAdminUrl
+    : s.settings?.bundledOry?.kratosAdminUrl || '';
+  if (!kratosURL) return;
+  const key = `${s.settings?.provider?.issuer || ''}|${kratosURL}`;
   if (s.adminLoading || s.adminCheckedFor === key) return;
   s.adminCheckedFor = key;
   s.adminLoading = true;
@@ -175,6 +199,51 @@ async function maybeLoadAdminStatus(s, redraw) {
   }
   s.adminLoading = false;
   redraw();
+}
+
+/** @param {SetupState} s @param {(focus?: boolean) => void} draw */
+async function finishBundled(s, draw) {
+  const af = s.adminForm;
+  const needsAdmin = s.adminStatus?.supported && s.adminStatus.adminCount === 0;
+  if (needsAdmin) {
+    const email = af.email.trim();
+    if (!email || !email.includes('@')) { s.error = 'Enter a valid email address for your administrator account.'; return false; }
+    if (af.password.length < 12 || af.password.length > 128) { s.error = 'Password must be between 12 and 128 characters.'; return false; }
+    if (af.password !== af.confirm) { s.error = 'Passwords do not match.'; return false; }
+  }
+  s.busy = true;
+  s.form.busy = true;
+  draw(false);
+  try {
+    if (!providerIsBundled(s)) {
+      s.settings.provider = await pf.connect(s.form);
+      store.set(KEY_CHANGES, JSON.stringify(s.form.changes));
+    }
+    if (needsAdmin) {
+      await post('/v1/settings/ory/bootstrap-admin', {
+        email: af.email.trim(),
+        password: af.password,
+        firstName: af.firstName.trim() || undefined,
+        lastName: af.lastName.trim() || undefined,
+      });
+      s.adminStatus = { ...s.adminStatus, adminCount: 1 };
+    }
+    await post('/v1/setup/complete');
+    store.clear();
+    setCSRF('');
+    location.assign('/console/login?return=%2Fconsole%2Fpolicy');
+    return true;
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 410)) throw e;
+    s.error = s.form.error || plain(e);
+    s.form.error = '';
+    return false;
+  } finally {
+    af.password = '';
+    af.confirm = '';
+    s.form.busy = false;
+    s.busy = false;
+  }
 }
 
 /** @param {SetupState} s @param {(focus?: boolean) => void} draw */
@@ -298,16 +367,47 @@ function view(s) {
       ${err}${foot('Continue')}</form>`;
   } else if (s.step === 3) {
     const p = s.settings.provider;
-    const connected = p && !s.reconnect;
+    const bundledReady = isBundledReady(s);
+    const connected = p && !s.reconnect && !bundledReady;
+    let extra = html``;
+    let btnLabel = pf.submitLabel(s.form, s.settings.bundledOry || null);
+    if (bundledReady) {
+      if (s.adminStatus?.supported && s.adminStatus.adminCount === 0) {
+        const af = s.adminForm;
+        const role = s.settings.provider?.roles?.admin || s.form.adminRole;
+        extra = html`<div class="wiz mt-12">
+          <div class="wiz-head"><h3>Create your administrator account</h3><span class="pill ok">First admin</span></div>
+          <p class="wiz-note mt-8">You’ll use this account to sign in to the attest console with the <code>${role}</code> role. Passwords are stored directly by the built-in identity service.</p>
+          <div class="fields-2 mt-8">
+            <label class="field">Email<input data-af="email" type="email" value="${af.email}" placeholder="you@example.com" autocomplete="username" spellcheck="false" required></label>
+            <label class="field">First name (optional)<input data-af="firstName" value="${af.firstName}" autocomplete="given-name"></label>
+          </div>
+          <div class="fields-2">
+            <label class="field">Last name (optional)<input data-af="lastName" value="${af.lastName}" autocomplete="family-name"></label>
+            <span></span>
+          </div>
+          <div class="fields-2">
+            <label class="field">Password<input data-af="password" type="password" value="${af.password}" minlength="12" autocomplete="new-password" placeholder="At least 12 characters" required></label>
+            <label class="field">Confirm password<input data-af="confirm" type="password" value="${af.confirm}" minlength="12" autocomplete="new-password" required></label>
+          </div>
+        </div>`;
+        btnLabel = s.busy ? 'Finishing…' : 'Create admin & sign in';
+      } else if (s.adminStatus?.supported && s.adminStatus.adminCount >= 1) {
+        extra = html`<p class="consequence ok">Administrator account ready — sign in on the next screen.</p>`;
+        btnLabel = s.busy ? 'Finishing…' : 'Finish setup & sign in';
+      } else {
+        btnLabel = s.busy ? 'Finishing…' : 'Finish setup & sign in';
+      }
+    }
     body = html`<form data-step="3" novalidate>
       <h1 tabindex="-1">Connect your identity provider</h1>
-      <p class="lede">attest connects over OIDC only — never username and password. Pick how you want to configure your client and follow the steps below.</p>
+      <p class="lede">Choose how people sign in to attest.</p>
       ${connected
         ? html`<dl class="kv"><dt>Connected to</dt><dd>${providerLabel(p)} at ${host(p.issuer)}</dd><dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>${p.kratosAdminUrl ? html`<dt>Directory</dt><dd><code>${p.kratosAdminUrl}</code></dd>` : ''}</dl>
           ${s.form.changes.length ? pf.changesView(s.form.changes, s.form.adminRole, 'What attest did') : ''}
           <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><span class="btns"><button class="btn quiet" type="button" data-reconnect>Connect again</button><button class="btn primary" type="button" data-next>Continue</button></span></div>`
-        : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl, bundledOry: s.settings.bundledOry || null })}
-          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${s.form.busy ? raw('aria-busy="true"') : ''} ${(s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry) ? raw('disabled') : ''}>${pf.submitLabel(s.form, s.settings.bundledOry || null)}</button></div>`}
+        : html`${pf.form(s.form, { publicUrl: s.settings.publicUrl, bundledOry: s.settings.bundledOry || null })}${extra}${err}
+          <div class="flow-foot"><button class="btn quiet" type="button" data-back>Back</button><button class="btn primary" type="submit" ${(s.form.busy || s.busy) ? raw('aria-busy="true"') : ''} ${(s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry) ? raw('disabled') : ''}>${btnLabel}</button></div>`}
       </form>`;
   } else {
     const p = s.settings.provider || {};
