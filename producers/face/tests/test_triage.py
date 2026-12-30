@@ -402,6 +402,29 @@ def test_pending_delete_blocks_merge_eviction_transfers_and_staged_crash_cleans(
     assert reopened.delete("L", blob_store=blobs) is True
     assert blobs.get(staged_key) is None
 
+    # 4. Same first-sample crash WITHOUT pre-enrolling the source: merge() returns None
+    #    after transferring/draining staged cleanup so target deletion never strands the JPEG.
+    for idx, use_store_on_merge in enumerate((False, True)):
+        src_u = f"K0_{idx}"
+        tgt_u = f"L0_{idx}"
+        write_calls["n"] = 0
+        monkeypatch.setattr(store, "_write", _crash_on_second_write)
+        with pytest.raises(BaseException, match="simulated SIGKILL"):
+            store.add_sample(src_u, v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+        monkeypatch.setattr(store, "_write", orig_write)
+        u_staged = [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("owner") == src_u and p.get("reason") == "staged"]
+        assert len(u_staged) == 1
+        u_key = u_staged[0]["value"]
+        assert blobs.get(u_key) is not None
+        reopened_u = Store(tmp_path)
+        assert reopened_u.merge(src_u, tgt_u, blob_store=blobs if use_store_on_merge else None) is None
+        if not use_store_on_merge:
+            assert reopened_u.delete(tgt_u, blob_store=blobs) is True
+        else:
+            assert reopened_u.delete(tgt_u, blob_store=blobs) is False
+        assert blobs.get(u_key) is None
+        assert [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("value") == u_key] == []
+
 
 def test_abandoned_tmp_recovery_and_delete_intent_before_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = Store(tmp_path)
