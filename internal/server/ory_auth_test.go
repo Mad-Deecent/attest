@@ -872,4 +872,87 @@ func TestBundledOryConfigAndBootstrapAdmin(t *testing.T) {
 	if strings.Index(js, "option('ory'") > strings.Index(js, "option('keycloak'") {
 		t.Fatal("expected Ory to appear before Keycloak in provider-form.js")
 	}
+
+	// Pre-connect bundledOry fallback allows GET /v1/settings/ory/admin-status during setup only.
+	noOIDCSrv, err := New(Config{
+		Tokens:    map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+		PublicURL: "https://attest.example.com",
+		BundledOry: &BundledOryConfig{
+			HydraPublicURL: "https://hydra.example.com",
+			HydraAdminURL:  "http://127.0.0.1:4445",
+			KratosAdminURL: kratosSrv.URL,
+		},
+		Fusion: perception.DefaultConfig(),
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noOIDCLive := noOIDCSrv.cur()
+	preSt := noOIDCLive.settings
+	preSt.SetupComplete = false
+	preLive, err := noOIDCSrv.build(preSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noOIDCSrv.live.Store(preLive)
+	preRec := httptest.NewRecorder()
+	preReq := httptest.NewRequest(http.MethodGet, "/v1/settings/ory/admin-status", nil)
+	preReq.Header.Set("Authorization", "Bearer admin-tok")
+	noOIDCSrv.Handler().ServeHTTP(preRec, preReq)
+	if preRec.Code != http.StatusOK || !strings.Contains(preRec.Body.String(), `"supported":true`) {
+		t.Fatalf("expected pre-connect bundled admin-status supported=true, got %d %s", preRec.Code, preRec.Body.String())
+	}
+	doneNoOIDC := noOIDCSrv.cur().settings
+	doneNoOIDC.SetupComplete = true
+	doneNoOIDCLive, err := noOIDCSrv.build(doneNoOIDC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noOIDCSrv.live.Store(doneNoOIDCLive)
+	postRec := httptest.NewRecorder()
+	postReq := httptest.NewRequest(http.MethodGet, "/v1/settings/ory/admin-status", nil)
+	postReq.Header.Set("Authorization", "Bearer admin-tok")
+	noOIDCSrv.Handler().ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK || !strings.Contains(postRec.Body.String(), `"supported":false`) {
+		t.Fatalf("expected post-setup without OIDC admin-status supported=false, got %d %s", postRec.Code, postRec.Body.String())
+	}
+
+	// ?source=bundled always queries bundled Kratos (never a previously connected external Ory provider).
+	emptyBundled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	}))
+	defer emptyBundled.Close()
+	mixedSrv, err := New(Config{
+		Tokens:    map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+		PublicURL: "https://attest.example.com",
+		OIDC: &OIDCConfig{
+			Issuer:         "https://external-hydra.example.com",
+			ClientID:       "attest-enroll",
+			KratosAdminURL: kratosSrv.URL, // already has 1 admin
+		},
+		BundledOry: &BundledOryConfig{
+			HydraPublicURL: "https://hydra.example.com",
+			HydraAdminURL:  "http://127.0.0.1:4445",
+			KratosAdminURL: emptyBundled.URL, // 0 admins
+		},
+		Fusion: perception.DefaultConfig(),
+	}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixSt := mixedSrv.cur().settings
+	mixSt.SetupComplete = false
+	mixLive, err := mixedSrv.build(mixSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedSrv.live.Store(mixLive)
+	mixRec := httptest.NewRecorder()
+	mixReq := httptest.NewRequest(http.MethodGet, "/v1/settings/ory/admin-status?source=bundled", nil)
+	mixReq.Header.Set("Authorization", "Bearer admin-tok")
+	mixedSrv.Handler().ServeHTTP(mixRec, mixReq)
+	if mixRec.Code != http.StatusOK || !strings.Contains(mixRec.Body.String(), `"adminCount":0`) {
+		t.Fatalf("expected ?source=bundled to report 0 admins from bundled Kratos, got %d %s", mixRec.Code, mixRec.Body.String())
+	}
 }

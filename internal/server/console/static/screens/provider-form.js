@@ -233,14 +233,8 @@ export function form(st, ctx) {
 
   const oryBundledPanel = bundled
     ? html`<div class="wiz">
-      <div class="wiz-head"><h3>Bundled Ory detected</h3><span class="pill ok">Ready</span></div>
-      <p class="wiz-note mt-8">attest manages OIDC client provisioning, sign-in, consent, and your first administrator account automatically — zero manual setup required.</p>
-      <dl class="kv">
-        <dt>Hydra issuer</dt><dd><code>${bundled.hydraPublicUrl}</code></dd>
-        <dt>Hydra Admin</dt><dd><code>${bundled.hydraAdminUrl}</code></dd>
-        ${bundled.kratosPublicUrl ? html`<dt>Kratos /auth UI</dt><dd><code>${bundled.kratosPublicUrl}</code></dd>` : ''}
-        ${bundled.kratosAdminUrl ? html`<dt>Kratos Admin</dt><dd><code>${bundled.kratosAdminUrl}</code></dd>` : ''}
-      </dl>
+      <div class="wiz-head"><h3>Built-in identity ready</h3><span class="pill ok">Ready</span></div>
+      <p class="wiz-note mt-8">attest manages sign-in, OIDC, and administrator accounts automatically on this server — nothing to configure manually.</p>
     </div>`
     : html`<div class="wiz">
       <div class="wiz-head"><h3>Bundled Ory is not enabled on this server</h3><span class="pill">Sidecars off</span></div>
@@ -571,7 +565,8 @@ export function changesView(changes, adminRole, title) {
         : c.action === 'updated' ? `Updated the sign-in client ${c.name}: ${(c.note || '').replace(/redirect URI/g, 'return address')}`
           : `The sign-in client ${c.name} was already set up`];
     } else if (c.object === 'directory') {
-      out = ['ok', `Verified Ory Kratos Admin API at ${c.name}${c.note ? ` (${c.note.replace(/^verified Ory Kratos Admin API\s*/, '')})` : ''}`];
+      const cleaned = (c.note || '').replace(/^verified Ory Kratos Admin API\s*/i, '').replace(/^\((.*)\)$/, '$1').trim();
+      out = ['ok', `Verified Ory Kratos Admin API at ${c.name}${cleaned ? ` (${cleaned})` : ''}`];
     } else if (c.object === 'auth-ui') {
       out = ['ok', `Enabled built-in /auth sign-in UI backed by ${c.name}`];
     } else if (c.object === 'role grant') {

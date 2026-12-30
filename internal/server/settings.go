@@ -322,13 +322,25 @@ func (l *live) oryAdminRole() string {
 // Returns counts only — never personal data.
 func (s *Server) oryAdminStatus(w http.ResponseWriter, r *http.Request, _ Principal) {
 	l := s.cur()
-	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
+	kratosURL := ""
+	if r.URL.Query().Get("source") == "bundled" {
+		if l.settings.SetupComplete || s.bundledOry == nil || s.bundledOry.KratosAdminURL == "" {
+			reply(w, http.StatusOK, map[string]any{"supported": false})
+			return
+		}
+		kratosURL = s.bundledOry.KratosAdminURL
+	} else if l.oidc != nil && l.oidc.cfg.KratosAdminURL != "" {
+		kratosURL = l.oidc.cfg.KratosAdminURL
+	} else if !l.settings.SetupComplete && s.bundledOry != nil && s.bundledOry.KratosAdminURL != "" {
+		kratosURL = s.bundledOry.KratosAdminURL
+	}
+	if kratosURL == "" {
 		reply(w, http.StatusOK, map[string]any{"supported": false})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	list, err := (provider.KratosAdmin{BaseURL: l.oidc.cfg.KratosAdminURL, Client: providerClient}).ListIdentities(ctx, 20)
+	list, err := (provider.KratosAdmin{BaseURL: kratosURL, Client: providerClient}).ListIdentities(ctx, 20)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err.Error())
 		return

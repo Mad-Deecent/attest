@@ -144,7 +144,7 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 
 	res.Changes = append(res.Changes, dirChanges...)
 
-	if adminBase != "" && len(req.Roles) > 0 {
+	if adminBase != "" && kratosBase == "" && len(req.Roles) > 0 {
 		adminRole := req.Roles[0]
 		res.Changes = append(res.Changes, Change{
 			Object: "role grant",
