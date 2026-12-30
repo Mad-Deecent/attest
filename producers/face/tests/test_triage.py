@@ -269,10 +269,10 @@ def test_merge_zero_copy_crash_boundaries_delete_drain_and_reserved_ids(tmp_path
     assert blobs.get(f"tgt-orig/{tgt_ref}.jpg") is not None
     assert blobs.get(f"src-m/{src_ref}.jpg") is not None
 
-    # Deleting source while merge cleanup is still pending drains it (propagating errors, never returning False!).
+    # Deleting source while target's merge cleanup is still pending drains it (propagating errors, never returning False!).
     reopened2 = Store(tmp_path)
     with pytest.raises(OSError, match="delete boom"):
-        reopened2.delete("src-m", blob_store=blobs)
+        reopened2.delete("tgt-orig", blob_store=blobs)
 
     # Fresh BlobStore (cleanup recovered): conflicting merge rejected; same-target replays and cleans evicted target crop.
     fresh_blobs = LocalDiskBlobStore(tmp_path / "refs")
@@ -295,6 +295,50 @@ def test_merge_zero_copy_crash_boundaries_delete_drain_and_reserved_ids(tmp_path
     # Deleting target removes its transferred immutable crop too.
     assert reopened3.delete("tgt-orig", blob_store=fresh_blobs) is True
     assert fresh_blobs.get(tgt_refs[0].blob_key) is None
+
+
+def test_evicted_transferred_crop_target_cleanup_and_no_resurrection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # 1. A -> B, then replacing A's transferred crop under B with failing unlink journals it for delete(B).
+    a_ref, _, _ = store.add_sample("A", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert a_ref
+    store.merge("A", "B", blob_store=blobs)
+    orig_delete = blobs.delete
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("unlink fail")))
+    store.add_sample("B", v1, "m", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
+    assert blobs.get(f"A/{a_ref}.jpg") is not None
+    with pytest.raises(OSError, match="unlink fail"):
+        store.delete("B", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    assert Store(tmp_path).delete("B", blob_store=blobs) is True
+    assert blobs.get(f"A/{a_ref}.jpg") is None
+
+    # 2. Retired source A cannot be resurrected via put, add_sample, or merge target.
+    with pytest.raises(ValueError, match="already merged"):
+        store.put("A", v1, "m")
+    with pytest.raises(ValueError, match="already merged"):
+        store.add_sample("A", v1, "m")
+    store.add_sample("C", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    with pytest.raises(ValueError, match="already merged"):
+        store.merge("C", "A", blob_store=blobs)
+
+    # 3. D -> E then F -> E evicting D's crop with failing cleanup: delete(E) fails until drained.
+    d_ref, _, _ = store.add_sample("D", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert d_ref
+    store.merge("D", "E", blob_store=blobs)
+    store.add_sample("F", v1, "m", crop_bytes=_jpeg_bytes(140, 140), blob_store=blobs, face_px=100, score=0.95)
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("evict fail")))
+    with pytest.raises(OSError, match="evict fail"):
+        store.merge("F", "E", blob_store=blobs, max_refs=1)
+    assert blobs.get(f"D/{d_ref}.jpg") is not None
+    with pytest.raises(OSError, match="evict fail"):
+        Store(tmp_path).delete("E", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    assert Store(tmp_path).delete("E", blob_store=blobs) is True
+    assert blobs.get(f"D/{d_ref}.jpg") is None
 
 
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:

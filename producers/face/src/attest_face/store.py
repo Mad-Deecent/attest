@@ -246,11 +246,50 @@ class Store:
                 remaining.append({"kind": kind, "value": val})
         return remaining, first_err
 
+    def _drain_pending_for(self, blob_store: BlobStore, meta: dict[str, Any], pred: Any) -> tuple[bool, OSError | None]:
+        """Drain matching entries from ``meta['pendingDeletes']``."""
+        pending = list(meta["pendingDeletes"])
+        keep: list[dict[str, str]] = []
+        first_err: OSError | None = None
+        matched_any = False
+        for item in pending:
+            if not pred(item):
+                keep.append(item)
+                continue
+            matched_any = True
+            kind = str(item.get("kind", "key"))
+            val = str(item.get("value", ""))
+            if not val:
+                continue
+            try:
+                if kind == "prefix":
+                    blob_store.delete_prefix(val)
+                else:
+                    blob_store.delete(val)
+            except OSError as e:
+                if first_err is None:
+                    first_err = e
+                keep.append(item)
+        meta["pendingDeletes"] = keep
+        return matched_any, first_err
+
+    def _enqueue_pending(self, meta: dict[str, Any], keys: list[str], *, owner: str, prefix: str = "", reason: str = "evict") -> None:
+        existing = {(str(p.get("kind", "key")), str(p.get("value", ""))) for p in meta["pendingDeletes"]}
+        for k in keys:
+            if k and ("key", k) not in existing:
+                existing.add(("key", k))
+                meta["pendingDeletes"].append({"kind": "key", "value": k, "owner": owner, "reason": reason})
+        if prefix and ("prefix", prefix) not in existing:
+            existing.add(("prefix", prefix))
+            meta["pendingDeletes"].append({"kind": "prefix", "value": prefix, "owner": owner, "reason": reason})
+
     def put(self, identity: str, embedding: np.ndarray, model: str, sample_count: int = 1, *, status: str = "known") -> None:
         _check_identity_id(identity)
         vec = _unit(embedding)
         with self._lock, self._file_lock():
             prints, meta = self._split(self._read())
+            if identity in meta["merges"]:
+                raise ValueError(f"identity {identity!r} was already merged and cannot be written")
             prev = prints.get(identity) or {}
             entry: dict[str, Any] = {
                 "embedding": [float(x) for x in vec],
@@ -285,6 +324,10 @@ class Store:
     ) -> tuple[str | None, int, bool]:
         """Update an identity's running embedding mean and store a deduplicated crop.
 
+        Evicted/replaced crop keys are journaled atomically inside
+        ``pendingDeletes`` under ``owner=identity`` before unlinking so unlink
+        failures are never silently lost.
+
         Returns ``(primary_ref_id, total_ref_count, crop_saved)``.
         """
         _check_identity_id(identity)
@@ -296,6 +339,8 @@ class Store:
 
         with self._lock, self._file_lock():
             prints, meta = self._split(self._read())
+            if identity in meta["merges"]:
+                raise ValueError(f"identity {identity!r} was already merged and cannot be written")
             raw = prints.get(identity)
             if raw is None or raw.get("model") != model:
                 refs: list[CropRef] = []
@@ -371,6 +416,8 @@ class Store:
                 "status": eff_status,
                 "refs": [r.to_json() for r in refs],
             }
+            if blob_store is not None and to_delete:
+                self._enqueue_pending(meta, to_delete, owner=identity)
             try:
                 self._write(self._compose(prints, meta))
             except Exception:
@@ -383,13 +430,10 @@ class Store:
             primary = _primary_ref_obj(refs)
             total = len(refs)
 
-        if blob_store is not None and to_delete:
-            for k in to_delete:
-                if k:
-                    try:
-                        blob_store.delete(k)
-                    except OSError:
-                        pass
+            if blob_store is not None and to_delete:
+                del_set = set(to_delete)
+                self._drain_pending_for(blob_store, meta, lambda p: p.get("owner") == identity and p.get("value") in del_set)
+                self._write(self._compose(prints, meta))
         return (primary.ref_id if primary else None), total, crop_saved
 
     def merge(
@@ -423,16 +467,21 @@ class Store:
                     raise ValueError(
                         f"source {source_id!r} was already merged into a different target {rec.get('targetId')!r}"
                     )
-                pending = list(rec.get("cleanup") or [])
-                if pending and blob_store is not None:
-                    remaining, err = self._drain_cleanup_items(blob_store, pending)
-                    rec["cleanup"] = remaining
-                    merges[source_id] = rec
-                    self._write(self._compose(prints, meta))
+                if blob_store is not None:
+                    matched, err = self._drain_pending_for(
+                        blob_store,
+                        meta,
+                        lambda p: (p.get("owner") == source_id or p.get("owner") == target_id) and p.get("reason", "evict") == "evict",
+                    )
+                    if matched:
+                        self._write(self._compose(prints, meta))
                     if err is not None:
                         raise err
                 pref = str(rec.get("primaryRef") or "")
                 return (pref or None), int(rec.get("snapshotCount", 0))
+
+            if target_id in merges:
+                raise ValueError(f"target {target_id!r} was already merged and cannot receive merges")
 
             src_raw = prints.get(source_id)
             if src_raw is None:
@@ -477,26 +526,24 @@ class Store:
             primary = _primary_ref_obj(kept)
             total = len(kept)
 
-            cleanup_items: list[dict[str, str]] = []
-            if blob_store is not None:
-                seen: set[str] = set()
-                for k in to_delete:
-                    if k and k not in kept_keys and k not in seen:
-                        seen.add(k)
-                        cleanup_items.append({"kind": "key", "value": k})
-
+            evict_keys = [k for k in to_delete if k and k not in kept_keys]
+            if blob_store is not None and evict_keys:
+                self._enqueue_pending(meta, evict_keys, owner=target_id)
             merges[source_id] = {
                 "targetId": target_id,
                 "primaryRef": primary.ref_id if primary else "",
                 "snapshotCount": total,
-                "cleanup": cleanup_items,
             }
             # Single atomic write: zero blob writes/copies occur beforehand.
             self._write(self._compose(prints, meta))
 
-            if blob_store is not None and cleanup_items:
-                remaining, err = self._drain_cleanup_items(blob_store, cleanup_items)
-                merges[source_id]["cleanup"] = remaining
+            if blob_store is not None and evict_keys:
+                evict_set = set(evict_keys)
+                _, err = self._drain_pending_for(
+                    blob_store,
+                    meta,
+                    lambda p: p.get("owner") == target_id and p.get("value") in evict_set,
+                )
                 self._write(self._compose(prints, meta))
                 if err is not None:
                     raise err
@@ -529,39 +576,24 @@ class Store:
         with self._lock, self._file_lock():
             prints, meta = self._split(self._read())
             raw = prints.get(identity)
-            merges: dict[str, Any] = meta["merges"]
-            merge_rec = merges.get(identity)
-            merge_cleanup = list(merge_rec.get("cleanup") or []) if isinstance(merge_rec, dict) else []
-            pending = list(meta["pendingDeletes"])
             raw_keys = [str(r.get("blobKey", "")) for r in (raw or {}).get("refs", []) if r.get("blobKey")]
             raw_key_set = set(raw_keys)
-            matching_pending = [
-                p for p in pending
-                if p.get("value") == identity
-                or str(p.get("value", "")).startswith(f"{identity}/")
-                or str(p.get("value", "")) in raw_key_set
-            ]
 
-            if raw is None and not matching_pending and not merge_cleanup:
+            def _is_mine(p: dict[str, Any]) -> bool:
+                val = str(p.get("value", ""))
+                return (
+                    p.get("owner") == identity
+                    or val == identity
+                    or val.startswith(f"{identity}/")
+                    or val in raw_key_set
+                )
+
+            has_pending = any(_is_mine(p) for p in meta["pendingDeletes"])
+            if raw is None and not has_pending:
                 return False
 
             if blob_store is not None:
-                first_err: OSError | None = None
-                if merge_cleanup:
-                    rem_merge, err_m = self._drain_cleanup_items(blob_store, merge_cleanup)
-                    merge_rec["cleanup"] = rem_merge
-                    merges[identity] = merge_rec
-                    if err_m is not None and first_err is None:
-                        first_err = err_m
-                if raw is not None or matching_pending:
-                    # Only sweep keys owned by this identity; if identity was already
-                    # merged away, do NOT sweep its prefix because the target now owns
-                    # the immutable blob keys stored under <source_id>/<ref_id>.jpg.
-                    keys = list(raw_keys)
-                    sweep_prefix = identity if raw is not None else ""
-                    if raw is not None and identity in merges:
-                        sweep_prefix = ""
-                    # Avoid deleting any blob still referenced by another print.
+                if raw is not None:
                     other_keys = {
                         str(r.get("blobKey", ""))
                         for pid, pv in prints.items()
@@ -569,17 +601,15 @@ class Store:
                         for r in pv.get("refs", [])
                         if r.get("blobKey")
                     }
-                    keys = [k for k in keys if k not in other_keys]
+                    keys = [k for k in raw_keys if k not in other_keys]
+                    sweep_prefix = identity
                     if other_keys and any(k.startswith(f"{identity}/") for k in other_keys):
                         sweep_prefix = ""
-                    rem_new, err_d = self._execute_cleanup(blob_store, keys, prefix=sweep_prefix)
-                    other_pending = [p for p in pending if p not in matching_pending]
-                    meta["pendingDeletes"] = other_pending + rem_new
-                    if err_d is not None and first_err is None:
-                        first_err = err_d
+                    self._enqueue_pending(meta, keys, owner=identity, prefix=sweep_prefix, reason="delete")
+                _, err = self._drain_pending_for(blob_store, meta, _is_mine)
                 self._write(self._compose(prints, meta))
-                if first_err is not None:
-                    raise first_err
+                if err is not None:
+                    raise err
 
             if raw is not None:
                 del prints[identity]
