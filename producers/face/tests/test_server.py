@@ -213,3 +213,66 @@ def test_trigger_server_drains_in_flight_request_before_shutdown(tmp_path):
         release.set()
         stop.set()
         fake.close()
+
+
+def test_trigger_server_drain_timeout_bounds_shutdown(tmp_path):
+    fake = FakeAttest()
+    store = Store(tmp_path)
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    class StuckEngine(FakeFaceEngine):
+        def detect(self, image, *, score_threshold=0.6):
+            in_flight.set()
+            release.wait(5.0)
+            return super().detect(image, score_threshold=score_threshold)
+
+    snaps = FakeSnapshotSource({"cam-living": make_jpeg()})
+    proc = FaceProcessor(StuckEngine([make_det()]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+    svc = TriggerService(proc, snaps, trigger_token="trig-secret", camera_zones={"cam-living": "living-room"})
+
+    port = _free_port()
+    stop = threading.Event()
+    serve_done = threading.Event()
+
+    def run_serve():
+        serve(svc, f"127.0.0.1:{port}", stop_event=stop, drain_timeout=0.15)
+        serve_done.set()
+
+    threading.Thread(target=run_serve, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                with urllib.request.urlopen(f"{base}/healthz", timeout=1) as r:
+                    assert r.status == 204
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+        def send_stuck():
+            req = urllib.request.Request(
+                f"{base}/trigger",
+                data=json.dumps({"cameraId": "cam-living", "eventId": "stuck-1"}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer trig-secret"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=3).read()
+            except Exception:
+                pass
+
+        threading.Thread(target=send_stuck, daemon=True).start()
+        assert in_flight.wait(2.0)
+
+        t0 = time.monotonic()
+        stop.set()
+        assert serve_done.wait(1.5), "serve() hung past drain_timeout"
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        release.set()
+        stop.set()
+        fake.close()

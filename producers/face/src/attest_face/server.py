@@ -119,9 +119,12 @@ def make_handler(svc: TriggerService) -> type[BaseHTTPRequestHandler]:
 
 
 class DrainingHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer that tracks accepted requests and drains them on shutdown."""
+    """ThreadingHTTPServer that tracks accepted requests and drains them with a bounded timeout."""
 
-    daemon_threads = False
+    # Use daemon_threads=True and block_on_close=False so server_close() never
+    # overrides wait_drained(timeout=...) by joining wedged handlers forever.
+    daemon_threads = True
+    block_on_close = False
 
     def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], *, request_timeout: float = 30.0):
         self._drain_lock = threading.Lock()
@@ -196,5 +199,6 @@ def serve(
         httpd.serve_forever()
     finally:
         httpd.begin_drain()
-        httpd.wait_drained(timeout=drain_timeout)
+        if not httpd.wait_drained(timeout=drain_timeout):
+            log.warning("shutdown drain timed out after %.1fs; closing listener socket", drain_timeout)
         httpd.server_close()

@@ -67,6 +67,9 @@ def test_face_processor_rejects_mismatched_active_and_calibration_models(tmp_pat
     store = Store(tmp_path)
     with pytest.raises(ValueError, match="does not match active embedding model"):
         FaceProcessor(FakeFaceEngine([]), store, CAL, active_model="other-model")
+    empty_model_cal = Calibration(id="cal-empty", a=10.0, b=-5.0, bound=8.0, model="")
+    with pytest.raises(ValueError, match="does not match active embedding model"):
+        FaceProcessor(FakeFaceEngine([]), store, empty_model_cal, active_model="fake-face")
 
 
 def test_process_snapshot_end_to_end(tmp_path):

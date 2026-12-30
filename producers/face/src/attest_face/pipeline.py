@@ -129,7 +129,7 @@ class FaceProcessor:
         ttl: float = 30.0,
         min_score: float = 0.6,
     ):
-        if active_model and cal.model and cal.model != active_model:
+        if active_model and cal.model != active_model:
             raise ValueError(
                 f"calibration model {cal.model!r} does not match active embedding model {active_model!r}"
             )
