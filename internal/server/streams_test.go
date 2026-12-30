@@ -253,3 +253,152 @@ func TestWebhookStaticTokenAuthAndAliasAutoSurface(t *testing.T) {
 		t.Fatalf("expected shadow record transport=webhook")
 	}
 }
+
+func TestStreamEventDemotionBarrierPreventsResurrection(t *testing.T) {
+	const secretsHex = "4242424242424242424242424242424242424242424242424242424242424242"
+	srv, err := New(Config{
+		Data:       filepath.Join(t.TempDir(), "attest.json"),
+		SecretsKey: secretsHex,
+		Tokens:     map[string]Principal{"adm": {Kind: KindAdmin, ID: "admin-cli"}},
+	}, time.Now)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := srv.Handler()
+	call := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer adm")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if r := call(http.MethodPost, "/v1/integrations", map[string]any{
+		"id": "protect-bar", "name": "Protect", "kind": "unifi-protect",
+		"cameras": []integration.Camera{{ID: "cam-living", Name: "Living", Zone: "great-room", FaceRec: true}},
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", r.Code, r.Body.String())
+	}
+	if r := call(http.MethodPost, "/v1/integrations/protect-bar/promote", nil); r.Code != http.StatusOK {
+		t.Fatalf("promote: %d %s", r.Code, r.Body.String())
+	}
+
+	// Register a synthetic current worker generation so ingestStreamEvent passes the entry guard.
+	srv.streams.mu.Lock()
+	srv.streams.workers["protect-bar"] = &streamWorker{gen: 7, cancel: func() {}}
+	srv.streams.mu.Unlock()
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	srv.onBeforeIngestLock = func() {
+		close(paused)
+		<-release
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ingestStreamEvent("protect-bar", 7, integration.StreamEvent{
+			EventID:    "inflight-demote",
+			DeviceID:   "cam-living",
+			Kind:       "face",
+			ObservedAt: time.Now(),
+		})
+	}()
+
+	<-paused
+	// Demote to shadow while the active stream callback is paused right before settingsMu.
+	if r := call(http.MethodPost, "/v1/integrations/protect-bar/shadow", nil); r.Code != http.StatusOK {
+		t.Fatalf("shadow: %d %s", r.Code, r.Body.String())
+	}
+	close(release)
+	<-done
+
+	var pres []presenceView
+	_ = json.Unmarshal(call(http.MethodGet, "/v1/presence", nil).Body.Bytes(), &pres)
+	if len(pres) != 0 {
+		t.Fatalf("in-flight stream event resurrected live presence after demotion: %+v", pres)
+	}
+	if len(srv.shadowLog.List("protect-bar")) != 1 {
+		t.Fatalf("expected demoted in-flight event routed to shadow log")
+	}
+}
+
+func TestWebhookAliasRemovalBarrierPreventsStaleIdentity(t *testing.T) {
+	const secretsHex = "4242424242424242424242424242424242424242424242424242424242424242"
+	srv, err := New(Config{
+		Data:       filepath.Join(t.TempDir(), "attest.json"),
+		SecretsKey: secretsHex,
+		Tokens:     map[string]Principal{"adm": {Kind: KindAdmin, ID: "admin-cli"}},
+	}, time.Now)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := srv.Handler()
+	call := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer adm")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if r := call(http.MethodPut, "/v1/identities/ana", map[string]any{"displayName": "Ana"}); r.Code != http.StatusOK {
+		t.Fatalf("put identity: %d %s", r.Code, r.Body.String())
+	}
+	if r := call(http.MethodPost, "/v1/integrations", map[string]any{
+		"id": "protect-wh-bar", "name": "Protect", "kind": "unifi-protect",
+		"webhookSecret": "tok-bar",
+		"cameras":       []integration.Camera{{ID: "cam-front", Name: "Front", Zone: "porch", FaceRec: true}},
+		"aliases":       []integration.SourceAlias{{SourceLabel: "Natalie", IdentityID: "ana"}},
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", r.Code, r.Body.String())
+	}
+	if r := call(http.MethodPost, "/v1/integrations/protect-wh-bar/promote", nil); r.Code != http.StatusOK {
+		t.Fatalf("promote: %d %s", r.Code, r.Body.String())
+	}
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	srv.onBeforeIngestLock = func() {
+		close(paused)
+		<-release
+	}
+
+	payload := []byte(`{"alarm":{"name":"Front","sources":[{"device":"cam-front"}],"triggers":[{"type":"face_recognized","value":"Natalie","score":0.95}]}}`)
+	recCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ingest/webhooks/protect-wh-bar", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer tok-bar")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		recCh <- w
+	}()
+
+	<-paused
+	// Remove alias alignment for "Natalie" while webhook is paused right before settingsMu.
+	if r := call(http.MethodPut, "/v1/integrations/protect-wh-bar/aliases", map[string]any{
+		"aliases": []integration.SourceAlias{{SourceLabel: "Natalie", IdentityID: ""}},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("clear alias: %d %s", r.Code, r.Body.String())
+	}
+	close(release)
+	res := <-recCh
+	if res.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d %s", res.Code, res.Body.String())
+	}
+
+	var pres []presenceView
+	_ = json.Unmarshal(call(http.MethodGet, "/v1/presence", nil).Body.Bytes(), &pres)
+	if len(pres) != 1 || pres[0].Leading != nil || pres[0].State != "unknown" {
+		t.Fatalf("stale webhook published removed alias identity: %+v", pres)
+	}
+}

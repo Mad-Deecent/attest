@@ -133,11 +133,14 @@ func TestParseProtectAlarmWebhookShapes(t *testing.T) {
 		t.Fatalf("expected alarm.name alias match for Alice, got ok=%v err=%v %+v", ok, err, pe)
 	}
 
-	// 4. Negative / unknown signal with alarm named "Alice" MUST NEVER attribute Alice.
+	// 4. Negative / unknown signal (including conflicting key/type in either
+	// direction) with alarm named "Alice" MUST NEVER attribute Alice.
 	for _, raw := range []string{
 		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face","value":"unknown"}]}}`,
 		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"type":"face_unknown","value":"Alice"}]}}`,
 		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face","label":"unrecognized"}]}}`,
+		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face","type":"face_unknown"}]}}`,
+		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face_unknown","type":"face"}]}}`,
 	} {
 		pe, ok, err = ParseProtectAlarmWebhook(ig, []byte(raw), now)
 		if err != nil || !ok || pe.SourceLabel != "" || pe.IdentityID != "" || len(pe.Evidence.Candidates) != 0 {

@@ -307,6 +307,9 @@ func (s *Server) ingestStreamEvent(integrationID string, gen uint64, ev integrat
 	if prePE, ok := integration.BuildStreamParsedEvent(preIgs[preIdx], ev, now); ok && prePE.SourceLabel != "" {
 		s.recordObservedAlias(integrationID, prePE.SourceLabel, prePE.RawScore, now)
 	}
+	if s.onBeforeIngestLock != nil {
+		s.onBeforeIngestLock()
+	}
 
 	// Final eligibility check + Fusion observation are serialized with
 	// shadowIntegration / deleteIntegration under settingsMu so a stale callback

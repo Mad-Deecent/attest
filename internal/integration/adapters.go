@@ -157,21 +157,22 @@ func ParseProtectAlarmWebhook(ig Integration, body []byte, now time.Time) (Parse
 	}
 	alarmName := strings.TrimSpace(env.Alarm.Name)
 	for _, tr := range env.Alarm.Triggers {
-		kind := strings.ToLower(strings.TrimSpace(tr.Key))
-		if kind == "" {
-			kind = strings.ToLower(strings.TrimSpace(tr.Type))
+		trKey := strings.ToLower(strings.TrimSpace(tr.Key))
+		trType := strings.ToLower(strings.TrimSpace(tr.Type))
+		// Require an explicit face trigger kind and let explicit negatives in
+		// EITHER key or type win over positives so conflicting payloads can
+		// never fall back to an aliased alarm.name.
+		isFaceKind := func(s string) bool {
+			return s == "face" || s == "face_recognized" || s == "face_known" ||
+				s == "face_unknown" || s == "face_unrecognized"
 		}
-		// Require an explicit face trigger kind. Missing kinds never produce
-		// identity evidence, and explicit negative kinds (e.g. face_unknown)
-		// emit anonymous face evidence only — never falling back to alarm.name.
-		explicitNegative := false
-		switch kind {
-		case "face", "face_recognized", "face_known":
-		case "face_unknown", "face_unrecognized":
-			explicitNegative = true
-		default:
+		isNegKind := func(s string) bool {
+			return s == "face_unknown" || s == "face_unrecognized"
+		}
+		if !isFaceKind(trKey) && !isFaceKind(trType) {
 			continue
 		}
+		explicitNegative := isNegKind(trKey) || isNegKind(trType)
 		device := strings.TrimSpace(tr.Device)
 		if device == "" {
 			device = defaultDevice

@@ -776,19 +776,7 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var pe integration.ParsedEvent
-	var relevant bool
-	switch ig.Kind {
-	case integration.KindUniFiProtect:
-		pe, relevant, err = integration.ParseProtectAlarmWebhook(ig, body, now)
-		if err == nil && !relevant {
-			pe, relevant, err = integration.ParseProtectEvent(ig, body, now)
-		}
-	case integration.KindFrigate:
-		pe, relevant, err = integration.ParseFrigateEvent(ig, body, now)
-	default:
-		pe, relevant, err = integration.ParseGenericWebhook(ig, body, now)
-	}
+	pe, relevant, err := parseWebhookEvent(ig, body, now)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -800,7 +788,12 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 	if pe.SourceLabel != "" {
 		s.recordObservedAlias(ig.ID, pe.SourceLabel, pe.RawScore, now)
 	}
-	// Serialize final eligibility check and observation against shadow/delete retirement.
+	if s.onBeforeIngestLock != nil {
+		s.onBeforeIngestLock()
+	}
+	// Serialize final eligibility check, re-parse against live settings (so
+	// concurrent alias removals/reassignments, zone edits, or calibration
+	// changes are honored atomically), and Fusion observation against retirement.
 	s.settingsMu.Lock()
 	curIgs := s.cur().settings.Integrations
 	curIdx := slices.IndexFunc(curIgs, func(x integration.Integration) bool { return x.ID == id })
@@ -810,6 +803,17 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ig = curIgs[curIdx]
+	pe, relevant, err = parseWebhookEvent(ig, body, now)
+	if err != nil {
+		s.settingsMu.Unlock()
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !relevant {
+		s.settingsMu.Unlock()
+		reply(w, http.StatusAccepted, map[string]any{"status": "ignored"})
+		return
+	}
 	if ig.Mode != integration.ModeActive {
 		s.shadowLog.Record(integration.ShadowRecord{
 			IntegrationID: ig.ID,
@@ -847,6 +851,21 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		"zone":       pe.Zone,
 		"llr":        pe.LLR,
 	})
+}
+
+func parseWebhookEvent(ig integration.Integration, body []byte, now time.Time) (pe integration.ParsedEvent, relevant bool, err error) {
+	switch ig.Kind {
+	case integration.KindUniFiProtect:
+		pe, relevant, err = integration.ParseProtectAlarmWebhook(ig, body, now)
+		if err == nil && !relevant {
+			pe, relevant, err = integration.ParseProtectEvent(ig, body, now)
+		}
+	case integration.KindFrigate:
+		pe, relevant, err = integration.ParseFrigateEvent(ig, body, now)
+	default:
+		pe, relevant, err = integration.ParseGenericWebhook(ig, body, now)
+	}
+	return pe, relevant, err
 }
 
 func dedupeStrings(in []string) []string {

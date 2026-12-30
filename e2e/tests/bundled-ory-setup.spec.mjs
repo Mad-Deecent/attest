@@ -251,7 +251,7 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
 
   await expect.poll(async () => {
     const pres = await page.evaluate(async () => (await fetch('/v1/presence')).json());
-    return Array.isArray(pres) && pres.some((p) => p.zone === 'great-room' && String(p.subject || '').startsWith('unifi-protect/cam-living/'));
+    return Array.isArray(pres) && pres.some((p) => p.subject?.zone === 'great-room' && String(p.subject?.key || '').startsWith('unifi-protect/cam-living/'));
   }, { timeout: 10_000 }).toBe(true);
 
   await page.getByRole('link', { name: 'Presence' }).click();

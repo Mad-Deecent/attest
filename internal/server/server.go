@@ -168,9 +168,10 @@ type Server struct {
 	bundledOry        *BundledOryConfig
 	data              string
 	live              atomic.Pointer[live]
-	settingsMu        sync.Mutex
-	saveMu            sync.Mutex
-	now               func() time.Time
+	settingsMu         sync.Mutex
+	saveMu             sync.Mutex
+	now                func() time.Time
+	onBeforeIngestLock func() // optional test barrier hook; nil in production
 }
 
 func New(cfg Config, now func() time.Time) (*Server, error) {
