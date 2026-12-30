@@ -4,6 +4,11 @@ Stored in a 0700 directory as a 0600 JSON file replaced atomically. Raw images
 and embeddings never leave attest-face; optional head-and-shoulders reference
 crops live behind ``BlobStore`` and are deduplicated in embedding space plus
 quality/time window.
+
+Merge records and pending blob cleanups are committed atomically inside the
+same ``faceprints.json`` file under a reserved ``__meta__`` key so crashes at
+any write boundary cannot lose source crops, orphan evicted blobs, or lose
+idempotency/conflict protection.
 """
 
 from __future__ import annotations
@@ -23,6 +28,8 @@ from typing import Any, Iterator
 import numpy as np
 
 from .blob_store import BlobStore
+
+_META_KEY = "__meta__"
 
 
 def _utc_iso(dt: datetime | None = None) -> str:
@@ -133,108 +140,16 @@ def _primary_ref_obj(refs: list[CropRef]) -> CropRef | None:
     return max(refs, key=_quality)
 
 
+def _empty_meta() -> dict[str, Any]:
+    return {"merges": {}, "pendingDeletes": []}
+
+
 class Store:
     def __init__(self, data_dir: str | Path):
         self.dir = Path(data_dir).expanduser()
         self.path = self.dir / "faceprints.json"
-        self.pending_path = self.dir / "pending_blob_deletes.json"
-        self.pending_merges_path = self.dir / "pending_merges.json"
         self.lock_path = self.dir / ".faceprints.lock"
         self._lock = threading.Lock()
-
-    def _read_pending_merges(self) -> dict[str, dict[str, Any]]:
-        try:
-            raw = json.loads(self.pending_merges_path.read_text())
-            return raw if isinstance(raw, dict) else {}
-        except FileNotFoundError:
-            return {}
-
-    def _write_pending_merges(self, items: dict[str, dict[str, Any]]) -> None:
-        if not items:
-            try:
-                self.pending_merges_path.unlink()
-            except FileNotFoundError:
-                pass
-            return
-        self._ensure_dir()
-        fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".pending-merges-", suffix=".tmp")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(items, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_name, self.pending_merges_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-
-    def _read_pending(self) -> list[dict[str, str]]:
-        try:
-            raw = json.loads(self.pending_path.read_text())
-            return raw if isinstance(raw, list) else []
-        except FileNotFoundError:
-            return []
-
-    def _write_pending(self, items: list[dict[str, str]]) -> None:
-        if not items:
-            try:
-                self.pending_path.unlink()
-            except FileNotFoundError:
-                pass
-            return
-        self._ensure_dir()
-        fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".pending-", suffix=".tmp")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(items, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_name, self.pending_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-
-    def _cleanup_blobs(self, blob_store: BlobStore, keys: list[str], prefix: str = "") -> None:
-        pending = self._read_pending()
-        new_items = list(pending)
-        for k in keys:
-            if k:
-                new_items.append({"kind": "key", "value": k})
-        if prefix:
-            new_items.append({"kind": "prefix", "value": prefix})
-        # Deduplicate preserving order.
-        seen: set[tuple[str, str]] = set()
-        deduped: list[dict[str, str]] = []
-        for item in new_items:
-            pair = (str(item.get("kind", "")), str(item.get("value", "")))
-            if not pair[1] or pair in seen:
-                continue
-            seen.add(pair)
-            deduped.append({"kind": pair[0], "value": pair[1]})
-
-        remaining: list[dict[str, str]] = []
-        first_err: OSError | None = None
-        for item in deduped:
-            try:
-                if item["kind"] == "prefix":
-                    blob_store.delete_prefix(item["value"])
-                else:
-                    blob_store.delete(item["value"])
-            except OSError as e:
-                if first_err is None:
-                    first_err = e
-                remaining.append(item)
-        self._write_pending(remaining)
-        if first_err is not None:
-            raise first_err
 
     def _ensure_dir(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -259,9 +174,27 @@ class Store:
 
     def _read(self) -> dict[str, Any]:
         try:
-            return json.loads(self.path.read_text())
+            raw = json.loads(self.path.read_text())
+            return raw if isinstance(raw, dict) else {}
         except FileNotFoundError:
             return {}
+
+    def _split(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        meta_raw = data.get(_META_KEY)
+        if isinstance(meta_raw, dict):
+            merges = meta_raw.get("merges") if isinstance(meta_raw.get("merges"), dict) else {}
+            pending = meta_raw.get("pendingDeletes") if isinstance(meta_raw.get("pendingDeletes"), list) else []
+            meta = {"merges": dict(merges), "pendingDeletes": list(pending)}
+        else:
+            meta = _empty_meta()
+        prints = {k: v for k, v in data.items() if k != _META_KEY}
+        return prints, meta
+
+    def _compose(self, prints: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+        out = dict(prints)
+        if meta.get("merges") or meta.get("pendingDeletes"):
+            out[_META_KEY] = meta
+        return out
 
     def _write(self, data: dict[str, Any]) -> None:
         self._ensure_dir()
@@ -280,11 +213,54 @@ class Store:
                 pass
             raise
 
+    def _execute_cleanup(self, blob_store: BlobStore, keys: list[str], prefix: str = "") -> tuple[list[dict[str, str]], OSError | None]:
+        seen: set[tuple[str, str]] = set()
+        items: list[dict[str, str]] = []
+        for k in keys:
+            if k and ("key", k) not in seen:
+                seen.add(("key", k))
+                items.append({"kind": "key", "value": k})
+        if prefix and ("prefix", prefix) not in seen:
+            seen.add(("prefix", prefix))
+            items.append({"kind": "prefix", "value": prefix})
+        remaining: list[dict[str, str]] = []
+        first_err: OSError | None = None
+        for item in items:
+            try:
+                if item["kind"] == "prefix":
+                    blob_store.delete_prefix(item["value"])
+                else:
+                    blob_store.delete(item["value"])
+            except OSError as e:
+                if first_err is None:
+                    first_err = e
+                remaining.append(item)
+        return remaining, first_err
+
+    def _drain_cleanup_items(self, blob_store: BlobStore, items: list[dict[str, str]]) -> tuple[list[dict[str, str]], OSError | None]:
+        remaining: list[dict[str, str]] = []
+        first_err: OSError | None = None
+        for item in items:
+            kind = str(item.get("kind", "key"))
+            val = str(item.get("value", ""))
+            if not val:
+                continue
+            try:
+                if kind == "prefix":
+                    blob_store.delete_prefix(val)
+                else:
+                    blob_store.delete(val)
+            except OSError as e:
+                if first_err is None:
+                    first_err = e
+                remaining.append({"kind": kind, "value": val})
+        return remaining, first_err
+
     def put(self, identity: str, embedding: np.ndarray, model: str, sample_count: int = 1, *, status: str = "known") -> None:
         vec = _unit(embedding)
         with self._lock, self._file_lock():
-            data = self._read()
-            prev = data.get(identity) or {}
+            prints, meta = self._split(self._read())
+            prev = prints.get(identity) or {}
             entry: dict[str, Any] = {
                 "embedding": [float(x) for x in vec],
                 "model": model,
@@ -294,8 +270,8 @@ class Store:
             }
             if prev.get("refs"):
                 entry["refs"] = prev["refs"]
-            data[identity] = entry
-            self._write(data)
+            prints[identity] = entry
+            self._write(self._compose(prints, meta))
 
     def add_sample(
         self,
@@ -327,8 +303,8 @@ class Store:
         written_key = ""
 
         with self._lock, self._file_lock():
-            data = self._read()
-            raw = data.get(identity)
+            prints, meta = self._split(self._read())
+            raw = prints.get(identity)
             if raw is None or raw.get("model") != model:
                 refs: list[CropRef] = []
                 if raw is not None:
@@ -395,7 +371,7 @@ class Store:
                                 to_delete.append(evicted.blob_key)
                     crop_saved = True
 
-            data[identity] = {
+            prints[identity] = {
                 "embedding": [float(x) for x in mean_vec],
                 "model": model,
                 "sampleCount": sample_count,
@@ -404,7 +380,7 @@ class Store:
                 "refs": [r.to_json() for r in refs],
             }
             try:
-                self._write(data)
+                self._write(self._compose(prints, meta))
             except Exception:
                 if written_key and blob_store is not None:
                     try:
@@ -415,7 +391,7 @@ class Store:
             primary = _primary_ref_obj(refs)
             total = len(refs)
 
-        if blob_store is not None:
+        if blob_store is not None and to_delete:
             for k in to_delete:
                 if k:
                     try:
@@ -432,34 +408,41 @@ class Store:
         blob_store: BlobStore | None = None,
         max_refs: int = 8,
     ) -> tuple[str | None, int] | None:
-        """Merge ``source_id``'s embedding and best crops into ``target_id``.
+        """Atomically merge ``source_id`` into ``target_id``.
 
-        Returns ``(primary_ref_id, total_ref_count)``, or ``None`` if ``source_id``
-        was not stored.
+        Merge outcome and cleanup list commit inside the same ``faceprints.json``
+        write. Completed merge records are retained for idempotent same-target
+        replay and conflicting-target rejection (``ValueError``).
         """
-        to_delete: list[str] = []
         written_keys: list[str] = []
         with self._lock, self._file_lock():
-            pending_merges = self._read_pending_merges()
-            if source_id in pending_merges:
-                pm = pending_merges[source_id]
-                if pm.get("targetId") != target_id:
-                    raise ValueError(
-                        f"source {source_id!r} has a pending merge into a different target {pm.get('targetId')!r}"
-                    )
-                if blob_store is not None:
-                    self._cleanup_blobs(blob_store, [], prefix=source_id)
-                del pending_merges[source_id]
-                self._write_pending_merges(pending_merges)
-                pref = str(pm.get("primaryRef") or "")
-                return (pref or None), int(pm.get("snapshotCount", 0))
+            prints, meta = self._split(self._read())
+            merges: dict[str, Any] = meta["merges"]
 
-            data = self._read()
-            src_raw = data.get(source_id)
+            if source_id in merges:
+                rec = merges[source_id]
+                if rec.get("targetId") != target_id:
+                    raise ValueError(
+                        f"source {source_id!r} was already merged into a different target {rec.get('targetId')!r}"
+                    )
+                pending = list(rec.get("cleanup") or [])
+                if pending and blob_store is not None:
+                    remaining, err = self._drain_cleanup_items(blob_store, pending)
+                    rec["cleanup"] = remaining
+                    merges[source_id] = rec
+                    self._write(self._compose(prints, meta))
+                    if err is not None:
+                        raise err
+                pref = str(rec.get("primaryRef") or "")
+                return (pref or None), int(rec.get("snapshotCount", 0))
+
+            src_raw = prints.get(source_id)
             if src_raw is None:
                 return None
+
             src = _decode_print(source_id, src_raw)
-            tgt_raw = data.get(target_id)
+            tgt_raw = prints.get(target_id)
+            to_delete: list[str] = []
             if tgt_raw is not None and tgt_raw.get("model") == src.model:
                 tgt = _decode_print(target_id, tgt_raw)
                 sw = max(src.sample_count, 1)
@@ -506,7 +489,7 @@ class Store:
                     if evicted.blob_key:
                         to_delete.append(evicted.blob_key)
 
-                data[target_id] = {
+                prints[target_id] = {
                     "embedding": [float(x) for x in merged_vec],
                     "model": src.model,
                     "sampleCount": merged_count,
@@ -514,22 +497,30 @@ class Store:
                     "status": "known",
                     "refs": [r.to_json() for r in kept],
                 }
-                del data[source_id]
+                del prints[source_id]
                 primary = _primary_ref_obj(kept)
                 total = len(kept)
+
+                cleanup_items: list[dict[str, str]] = []
                 if blob_store is not None:
-                    pending_merges[source_id] = {
-                        "targetId": target_id,
-                        "primaryRef": primary.ref_id if primary else "",
-                        "snapshotCount": total,
-                    }
-                    self._write_pending_merges(pending_merges)
-                self._write(data)
+                    seen: set[tuple[str, str]] = set()
+                    for k in to_delete:
+                        if k and ("key", k) not in seen:
+                            seen.add(("key", k))
+                            cleanup_items.append({"kind": "key", "value": k})
+                    cleanup_items.append({"kind": "prefix", "value": source_id})
+
+                merges[source_id] = {
+                    "targetId": target_id,
+                    "primaryRef": primary.ref_id if primary else "",
+                    "snapshotCount": total,
+                    "cleanup": cleanup_items,
+                }
+                # Single atomic write commits target, removes source, and journals
+                # the merge record + full cleanup list together.
+                self._write(self._compose(prints, meta))
             except Exception:
                 if blob_store is not None:
-                    if source_id in pending_merges:
-                        del pending_merges[source_id]
-                        self._write_pending_merges(pending_merges)
                     for wk in written_keys:
                         try:
                             blob_store.delete(wk)
@@ -537,18 +528,18 @@ class Store:
                             pass
                 raise
 
-        if blob_store is not None:
-            with self._lock, self._file_lock():
-                self._cleanup_blobs(blob_store, to_delete, prefix=source_id)
-                pending_merges = self._read_pending_merges()
-                if source_id in pending_merges:
-                    del pending_merges[source_id]
-                    self._write_pending_merges(pending_merges)
-        return (primary.ref_id if primary else None), total
+            if blob_store is not None and merges[source_id]["cleanup"]:
+                remaining, err = self._drain_cleanup_items(blob_store, merges[source_id]["cleanup"])
+                merges[source_id]["cleanup"] = remaining
+                self._write(self._compose(prints, meta))
+                if err is not None:
+                    raise err
+            return (primary.ref_id if primary else None), total
 
     def get(self, identity: str) -> Faceprint | None:
         with self._lock, self._file_lock():
-            v = self._read().get(identity)
+            prints, _ = self._split(self._read())
+            v = prints.get(identity)
         if v is None:
             return None
         return _decode_print(identity, v)
@@ -567,27 +558,30 @@ class Store:
 
     def delete(self, identity: str, *, blob_store: BlobStore | None = None) -> bool:
         with self._lock, self._file_lock():
-            data = self._read()
-            raw = data.get(identity)
-            has_pending = any(
-                item.get("value") == identity or str(item.get("value", "")).startswith(f"{identity}/")
-                for item in self._read_pending()
-            )
-            if raw is None and not has_pending:
-                if blob_store is not None and self._read_pending():
-                    self._cleanup_blobs(blob_store, [])
+            prints, meta = self._split(self._read())
+            raw = prints.get(identity)
+            pending = list(meta["pendingDeletes"])
+            matching_pending = [
+                p for p in pending
+                if p.get("value") == identity or str(p.get("value", "")).startswith(f"{identity}/")
+            ]
+            if raw is None and not matching_pending:
                 return False
             keys = [str(r.get("blobKey", "")) for r in (raw or {}).get("refs", []) if r.get("blobKey")]
-            # Delete blobs and prefix BEFORE committing metadata removal so any
-            # filesystem failure leaves faceprints.json intact for a clean retry.
             if blob_store is not None:
-                self._cleanup_blobs(blob_store, keys, prefix=identity)
+                remaining_new, err = self._execute_cleanup(blob_store, keys, prefix=identity)
+                other_pending = [p for p in pending if p not in matching_pending]
+                merged_pending = other_pending + remaining_new
+                meta["pendingDeletes"] = merged_pending
+                self._write(self._compose(prints, meta))
+                if err is not None:
+                    raise err
             if raw is not None:
-                del data[identity]
-                self._write(data)
+                del prints[identity]
+            self._write(self._compose(prints, meta))
             return True
 
     def all(self) -> list[Faceprint]:
         with self._lock, self._file_lock():
-            data = self._read()
-        return [_decode_print(i, v) for i, v in sorted(data.items())]
+            prints, _ = self._split(self._read())
+        return [_decode_print(i, v) for i, v in sorted(prints.items())]
