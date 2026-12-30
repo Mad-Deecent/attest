@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,8 +41,9 @@ func (c Connector) now() time.Time {
 }
 
 // normalizeHost validates and normalizes a Protect controller address.
-// Accepts host, host:port, or http(s)://host[:port] (defaulting to https://).
-// Rejects userinfo, query strings, fragments, and non-root paths.
+// Accepts host, host:port, or https://host[:port] (defaulting to https://).
+// Rejects plaintext http://, userinfo, empty hostnames, invalid ports, query
+// strings, fragments, and non-root paths.
 func normalizeHost(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -51,8 +53,17 @@ func normalizeHost(raw string) (*url.URL, error) {
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, errors.New("protect host must be a valid hostname or http(s) URL")
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, errors.New("protect host must be a valid https:// hostname or URL")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return nil, errors.New("protect host must include a hostname")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, errors.New("protect host port must be between 1 and 65535")
+		}
 	}
 	if u.User != nil {
 		return nil, errors.New("protect host must not contain credentials")
@@ -69,6 +80,8 @@ func normalizeHost(raw string) (*url.URL, error) {
 
 func newHTTPClient(allowSelfSigned bool) (*http.Client, func()) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Never inherit HTTP(S)_PROXY env vars so X-API-KEY cannot be routed to a proxy.
+	tr.Proxy = nil
 	tr.TLSClientConfig = &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: allowSelfSigned,

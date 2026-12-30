@@ -257,7 +257,15 @@ func TestIntegrationEncryptionProbeSyncAndAutoDiscovery(t *testing.T) {
 	noKeyRec := httptest.NewRecorder()
 	noKeySrv.Handler().ServeHTTP(noKeyRec, noKeyReq)
 	if noKeyRec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 when ATTEST_SECRETS_KEY missing, got %d %s", noKeyRec.Code, noKeyRec.Body.String())
+		t.Fatalf("expected 409 when ATTEST_SECRETS_KEY missing for apiKey, got %d %s", noKeyRec.Code, noKeyRec.Body.String())
+	}
+	noKeyWHReq := httptest.NewRequest("POST", "/v1/integrations", strings.NewReader(`{"id":"p2","name":"Protect","kind":"unifi-protect","webhookSecret":"`+webhookSec+`"}`))
+	noKeyWHReq.Header.Set("Authorization", "Bearer admin-tok")
+	noKeyWHReq.Header.Set("Content-Type", "application/json")
+	noKeyWHRec := httptest.NewRecorder()
+	noKeySrv.Handler().ServeHTTP(noKeyWHRec, noKeyWHReq)
+	if noKeyWHRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when ATTEST_SECRETS_KEY missing for webhookSecret, got %d %s", noKeyWHRec.Code, noKeyWHRec.Body.String())
 	}
 
 	// 2. With ATTEST_SECRETS_KEY, API key and webhook secret are encrypted at rest and write-only.
@@ -414,4 +422,24 @@ func TestIntegrationEncryptionProbeSyncAndAutoDiscovery(t *testing.T) {
 	if len(cov) != 2 || cov[0].Zone != "living-room" || cov[0].MaxBand != "corroborated" || cov[1].Zone != "office" || cov[1].MaxBand != "confident" {
 		t.Fatalf("unexpected coverage after promote: %+v", cov)
 	}
+
+	// Stored encrypted API key MUST NOT be redirected to another host, kind, or TLS policy.
+	do("POST", "/v1/integrations/probe", map[string]any{
+		"integrationId": "protect-home",
+		"host":          "evil.example.local",
+	}, http.StatusConflict, nil)
+	do("POST", "/v1/integrations/probe", map[string]any{
+		"integrationId": "protect-home",
+		"kind":          "custom",
+	}, http.StatusConflict, nil)
+	do("POST", "/v1/integrations/probe", map[string]any{
+		"integrationId":      "protect-home",
+		"allowSelfSignedTls": false,
+	}, http.StatusConflict, nil)
+	do("PUT", "/v1/integrations/protect-home", map[string]any{
+		"host": "evil.example.local",
+	}, http.StatusConflict, nil)
+	do("PUT", "/v1/integrations/protect-home", map[string]any{
+		"allowSelfSignedTls": false,
+	}, http.StatusConflict, nil)
 }

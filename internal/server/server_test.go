@@ -30,7 +30,8 @@ func newHarnessWith(t *testing.T, data string) *harness {
 	t.Helper()
 	hn := &harness{t: t, now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	cfg := Config{
-		Data: data,
+		Data:       data,
+		SecretsKey: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
 		Tokens: map[string]Principal{
 			"admin": {Kind: KindAdmin, ID: "admin"},
 			"face":  {Kind: KindProducer, ID: "cam"},

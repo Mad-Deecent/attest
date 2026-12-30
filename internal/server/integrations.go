@@ -155,6 +155,17 @@ func (s *Server) openAPIKey(ig integration.Integration) (string, error) {
 	return plain, nil
 }
 
+func (s *Server) sealWebhookSecret(id, plaintext string) (string, error) {
+	if s.secrets == nil {
+		return "", statusError{http.StatusConflict, "ATTEST_SECRETS_KEY must be configured on the server before storing webhook secrets"}
+	}
+	sealed, err := s.secrets.Seal(plaintext, webhookSecretAAD(id))
+	if err != nil {
+		return "", statusError{http.StatusInternalServerError, "could not encrypt webhook secret"}
+	}
+	return sealed, nil
+}
+
 func (s *Server) openWebhookSecret(ig integration.Integration) (string, error) {
 	if !secretbox.IsSealed(ig.WebhookSecret) {
 		return ig.WebhookSecret, nil
@@ -214,16 +225,17 @@ func (s *Server) createIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		ig.APIKeyEncrypted = sealed
 	}
 	if ws := strings.TrimSpace(in.WebhookSecret); ws != "" {
-		if s.secrets != nil {
-			sealed, err := s.secrets.Seal(ws, webhookSecretAAD(ig.ID))
-			if err != nil {
-				fail(w, http.StatusInternalServerError, "could not encrypt webhook secret")
+		sealed, err := s.sealWebhookSecret(ig.ID, ws)
+		if err != nil {
+			var se statusError
+			if errors.As(err, &se) {
+				fail(w, se.status, se.msg)
 				return
 			}
-			ig.WebhookSecret = sealed
-		} else {
-			ig.WebhookSecret = ws
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
 		}
+		ig.WebhookSecret = sealed
 	}
 	if len(ig.Devices) > 0 {
 		integration.SyncCamerasFromDevices(&ig)
@@ -275,6 +287,17 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		return
 	}
 	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
+		newKey := strings.TrimSpace(body.APIKey)
+		// Bind stored encrypted API keys to their original host and TLS policy.
+		// Changing destination or TLS trust requires supplying a fresh key.
+		if cur.APIKeyEncrypted != "" && newKey == "" {
+			if body.Host != "" && strings.TrimSpace(body.Host) != cur.Host {
+				return statusError{http.StatusConflict, "provide a new apiKey when changing host"}
+			}
+			if body.AllowSelfSignedTLS != nil && *body.AllowSelfSignedTLS != cur.AllowSelfSignedTLS {
+				return statusError{http.StatusConflict, "provide a new apiKey when changing TLS verification settings"}
+			}
+		}
 		if body.Name != "" {
 			cur.Name = strings.TrimSpace(body.Name)
 		}
@@ -293,23 +316,19 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		if body.AllowSelfSignedTLS != nil {
 			cur.AllowSelfSignedTLS = *body.AllowSelfSignedTLS
 		}
-		if key := strings.TrimSpace(body.APIKey); key != "" {
-			sealed, err := s.sealAPIKey(cur.ID, key)
+		if newKey != "" {
+			sealed, err := s.sealAPIKey(cur.ID, newKey)
 			if err != nil {
 				return err
 			}
 			cur.APIKeyEncrypted = sealed
 		}
 		if ws := strings.TrimSpace(body.WebhookSecret); ws != "" {
-			if s.secrets != nil {
-				sealed, err := s.secrets.Seal(ws, webhookSecretAAD(cur.ID))
-				if err != nil {
-					return statusError{http.StatusInternalServerError, "could not encrypt webhook secret"}
-				}
-				cur.WebhookSecret = sealed
-			} else {
-				cur.WebhookSecret = ws
+			sealed, err := s.sealWebhookSecret(cur.ID, ws)
+			if err != nil {
+				return err
 			}
+			cur.WebhookSecret = sealed
 		}
 		if body.Devices != nil {
 			cur.Devices = body.Devices
@@ -396,20 +415,24 @@ func (s *Server) probeIntegration(w http.ResponseWriter, r *http.Request, _ Prin
 	kind := strings.TrimSpace(body.Kind)
 	host := strings.TrimSpace(body.Host)
 	apiKey := strings.TrimSpace(body.APIKey)
-	allowSelfSigned := false
-	if existing != nil {
-		if kind == "" {
-			kind = existing.Kind
-		}
-		if host == "" {
-			host = existing.Host
-		}
-		allowSelfSigned = existing.AllowSelfSignedTLS
-	}
-	if body.AllowSelfSignedTLS != nil {
-		allowSelfSigned = *body.AllowSelfSignedTLS
-	}
+	var allowSelfSigned bool
 	if apiKey == "" && existing != nil {
+		// Never send a stored encrypted key to a caller-overridden kind, host, or TLS policy.
+		if kind != "" && kind != existing.Kind {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing integration kind")
+			return
+		}
+		if host != "" && host != existing.Host {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing host")
+			return
+		}
+		if body.AllowSelfSignedTLS != nil && *body.AllowSelfSignedTLS != existing.AllowSelfSignedTLS {
+			fail(w, http.StatusConflict, "provide a new apiKey when changing TLS verification settings")
+			return
+		}
+		kind = existing.Kind
+		host = existing.Host
+		allowSelfSigned = existing.AllowSelfSignedTLS
 		opened, err := s.openAPIKey(*existing)
 		if err != nil {
 			var se statusError
@@ -421,6 +444,19 @@ func (s *Server) probeIntegration(w http.ResponseWriter, r *http.Request, _ Prin
 			return
 		}
 		apiKey = opened
+	} else {
+		if existing != nil {
+			if kind == "" {
+				kind = existing.Kind
+			}
+			if host == "" {
+				host = existing.Host
+			}
+			allowSelfSigned = existing.AllowSelfSignedTLS
+		}
+		if body.AllowSelfSignedTLS != nil {
+			allowSelfSigned = *body.AllowSelfSignedTLS
+		}
 	}
 	conn, ok := s.connectors.Get(kind)
 	if !ok {
@@ -619,10 +655,17 @@ func (s *Server) RunDiscoveryOnce(ctx context.Context) {
 			s.discovery.RecordError(ig.ID, s.now(), err.Error())
 			continue
 		}
-		// Re-read current integration before diffing in case the operator updated it mid-probe.
+		// Re-read current integration and ensure it wasn't deleted, recreated, or reconfigured mid-probe.
 		curList := s.cur().settings.Integrations
 		if idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == ig.ID }); idx >= 0 {
-			s.discovery.UpdateSnapshot(curList[idx], snap)
+			cur := curList[idx]
+			if cur.CreatedAt.Equal(ig.CreatedAt) &&
+				cur.Host == ig.Host &&
+				cur.Kind == ig.Kind &&
+				cur.AllowSelfSignedTLS == ig.AllowSelfSignedTLS &&
+				cur.APIKeyEncrypted == ig.APIKeyEncrypted {
+				s.discovery.UpdateSnapshot(cur, snap)
+			}
 		}
 	}
 }

@@ -18,7 +18,6 @@ func TestNormalizeHost(t *testing.T) {
 		{"nvr.local", "https://nvr.local"},
 		{"192.0.2.10:8443/", "https://192.0.2.10:8443"},
 		{"https://protect.example.com", "https://protect.example.com"},
-		{"http://127.0.0.1:9000", "http://127.0.0.1:9000"},
 	} {
 		u, err := normalizeHost(good.in)
 		if err != nil || u.String() != good.want {
@@ -27,7 +26,10 @@ func TestNormalizeHost(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"",
+		"http://127.0.0.1:9000",
 		"ftp://nvr.local",
+		"https://:8443",
+		"https://nvr.local:99999",
 		"https://user:pass@nvr.local",
 		"https://nvr.local/proxy",
 		"https://nvr.local?a=1",
@@ -36,6 +38,11 @@ func TestNormalizeHost(t *testing.T) {
 		if _, err := normalizeHost(bad); err == nil {
 			t.Fatalf("expected error for %q", bad)
 		}
+	}
+	client, cleanup := newHTTPClient(false)
+	defer cleanup()
+	if tr, ok := client.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("expected transport Proxy=nil to ignore inherited HTTP(S)_PROXY env vars, got %+v", client.Transport)
 	}
 }
 

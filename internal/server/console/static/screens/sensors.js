@@ -421,7 +421,7 @@ function drawWizard() {
         ${isProtect ? html`
           <label class="field">Controller host<input class="mono-in" name="host" value="${w.host}" placeholder="https://192.0.2.10" required></label>
           <label class="field">Protect API key<input class="mono-in" name="apiKey" type="password" autocomplete="off" value="${w.apiKey}" placeholder="Paste Integration API key" required><span class="hint">Stored encrypted server-side with AES-256-GCM (write-only; never returned to browsers).</span></label>
-          <label class="wiz-check mt-8"><input type="checkbox" name="allowSelfSignedTls" ${w.allowSelfSignedTls ? raw('checked') : ''}><span>Allow self-signed TLS (local controller)</span></label>
+          <label class="wiz-check mt-8"><input type="checkbox" name="allowSelfSignedTls" ${w.allowSelfSignedTls ? raw('checked') : ''}><span>Disable TLS certificate verification (self-signed local controller)</span></label>
           <details class="more mt-8"><summary>Advanced &amp; webhook options</summary>
             <div class="fields-2 mt-8">
               <label class="field">Calibration profile<input class="mono-in" name="calibration" value="${w.calibration}"></label>
