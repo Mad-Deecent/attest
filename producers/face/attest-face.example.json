@@ -1,0 +1,26 @@
+{
+  "attest": {
+    "url": "http://localhost:8420",
+    "token": "dev-face-token"
+  },
+  "triggerTokenEnv": "FACE_TRIGGER_TOKEN",
+  "ttlSeconds": 30,
+  "dataDir": "~/.local/share/attest-face",
+  "modelsDir": "~/.cache/attest-face-models",
+  "calibration": "",
+  "threads": 2,
+  "minScore": 0.6,
+  "minEnrollScore": 0.7,
+  "minEnrollFacePx": 64,
+  "listen": "127.0.0.1:8432",
+  "cameras": [
+    {
+      "id": "cam-living",
+      "zone": "living-room",
+      "snapshotUrl": "https://192.0.2.10/proxy/protect/integration/v1/cameras/cam-living/snapshot",
+      "apiKeyEnv": "PROTECT_API_KEY",
+      "apiKeyHeader": "X-API-KEY",
+      "allowSelfSignedTls": true
+    }
+  ]
+}

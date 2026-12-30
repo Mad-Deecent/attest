@@ -33,6 +33,18 @@ jobs:
         working-directory: producers/voice
         run: uv run pytest -q
 
+  face-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Run attest-face pytest suite
+        working-directory: producers/face
+        run: uv run pytest -q
+
   helm-lint:
     runs-on: ubuntu-latest
     steps:
@@ -205,3 +217,8 @@ jobs:
           context: producers/voice
           push: false
           tags: attest-voice:ci
+      - uses: docker/build-push-action@v6
+        with:
+          context: producers/face
+          push: false
+          tags: attest-face:ci
