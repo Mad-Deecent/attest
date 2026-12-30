@@ -239,10 +239,12 @@ function view(s) {
     const granted = pf.adminGranted(s.form.changes);
     const who = known && granted
       ? html`<p class="consequence ok">Your account already has <code>${role}</code> assigned and is ready to sign in.</p>`
-      : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
+      : known
+        ? html`<p class="consequence"><b>Nobody can sign in to this console yet.</b> In ${p.kind === 'keycloak' ? 'Keycloak' : 'your identity provider'}, assign <code>${role}</code> to your own account${realm ? html` in realm <b>${realm}</b>` : ''} before activating SSO.</p>`
+        : html`<p class="consequence plain">Before continuing, confirm your own account${realm ? html` in realm <b>${realm}</b>` : ''} has the <code>${role}</code> role assigned so you can sign in on the next screen.</p>`;
     body = html`<form data-step="4" novalidate>
       <h1 tabindex="-1">Review &amp; activate</h1>
-      <p class="lede">Confirm your settings below. Activating SSO retires the one-time setup code from your logs and switches this console to sign-in through your identity provider.</p>
+      <p class="lede">Confirm your settings below. Activating SSO invalidates the one-time setup code printed in your logs and switches this console to sign-in through your identity provider.</p>
       <dl class="kv"><dt>Public address</dt><dd>${s.settings.publicUrl}</dd>
         <dt>Identity provider</dt><dd>${p.kind === 'keycloak' ? 'Keycloak' : 'Identity provider'} at ${host(p.issuer || '')}${realm ? html`, realm ${realm}` : ''}</dd>
         <dt>Sign-in client</dt><dd>${p.clientId ? html`<code>${p.clientId}</code>` : 'None'}</dd>

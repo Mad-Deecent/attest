@@ -126,8 +126,9 @@ export function form(st, ctx) {
       <div class="wiz-kv"><span>Web origins</span>${copyChip(origin)}</div>
     `)}
     ${wizStep(st, 'kc-oidc-3', 3, 'Enforce PKCE (S256)', html`
-      <p class="wiz-note">Open <b>Advanced → Advanced settings</b> (scroll past Fine Grain OpenID Connect Configuration — or on newer Keycloak, <b>Settings → Capability config</b>), set <b>Proof Key for Code Exchange Code Challenge Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
-      <p class="wiz-note">Leave token signature algorithms (<code>RS256</code> / <code>HS256</code>) at their defaults — <code>S256</code> is the PKCE code challenge method, not a signing algorithm. attest always sends PKCE <code>S256</code> automatically.</p>
+      <p class="wiz-note"><b>Keycloak 26.3+:</b> Open <b>Settings → Capability config</b>, toggle <b>Require PKCE</b> <b>ON</b>, set <b>PKCE Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
+      <p class="wiz-note"><b>Keycloak 26.2 and earlier:</b> Open <b>Advanced → Advanced settings</b>, set <b>Proof Key for Code Exchange Code Challenge Method</b> to <code>S256</code>, and click <b>Save</b>.</p>
+      <p class="wiz-note">Leave <b>Authorization Signed Response Algorithm</b> (and other signing algorithms like <code>RS256</code> / <code>HS256</code>) blank/default — setting <code>HS256</code> on a public client breaks sign-in redirects.</p>
     `)}
     ${wizStep(st, 'kc-oidc-4', 4, 'Create roles and assign yourself admin', html`
       <p class="wiz-note">Under <b>Realm roles → Create role</b>, add these three roles, then assign <code>${st.adminRole}</code> to your own account under <b>Users → Role mapping</b>.</p>
