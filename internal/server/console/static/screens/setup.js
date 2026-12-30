@@ -309,10 +309,7 @@ async function createFirstAdmin(s, draw) {
     af.email = '';
     af.firstName = '';
     af.lastName = '';
-    s.adminStatus = await get('/v1/settings/ory/admin-status');
-    const tgt = adminStatusTarget(s);
-    s.adminStatusFor = tgt ? tgt.key : '';
-    s.adminCheckedFor = tgt ? tgt.key : '';
+    resetAdminStatus(s);
     announce('Administrator account created.');
   } catch (e) {
     af.error = plain(e);
