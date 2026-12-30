@@ -160,12 +160,26 @@ func (d KeycloakDirectory) sysRoleSet() map[string]bool {
 	return out
 }
 
+func (a *kcAdmin) getRequiredList(ctx context.Context, path, label string, out any, isNil func() bool) error {
+	status, err := a.admin(ctx, http.MethodGet, path, nil, out)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("keycloak: %s returned status %d; refusing incomplete sync", label, status)
+	}
+	if isNil() {
+		return fmt.Errorf("keycloak: %s returned empty or null reply; refusing incomplete sync", label)
+	}
+	return nil
+}
+
 func (a *kcAdmin) listRealmRoles(ctx context.Context) ([]kcRoleRep, error) {
 	var all []kcRoleRep
 	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcRoleRep
 		path := fmt.Sprintf("/roles?first=%d&max=%d", page*kcPageSize, kcPageSize)
-		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
+		if err := a.getRequiredList(ctx, path, "roles", &batch, func() bool { return batch == nil }); err != nil {
 			return nil, err
 		}
 		if page == kcMaxPages {
@@ -187,7 +201,7 @@ func (a *kcAdmin) listRealmGroups(ctx context.Context) ([]kcGroupRep, error) {
 	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcGroupRep
 		path := fmt.Sprintf("/groups?first=%d&max=%d&briefRepresentation=true", page*kcPageSize, kcPageSize)
-		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
+		if err := a.getRequiredList(ctx, path, "groups", &batch, func() bool { return batch == nil }); err != nil {
 			return nil, err
 		}
 		if page == kcMaxPages {
@@ -223,19 +237,16 @@ func flattenGroups(in []kcGroupRep, depth int, out *[]kcGroupRep) {
 
 func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserRep, error) {
 	var all []kcUserRep
+	label := fmt.Sprintf("role %q users", roleName)
 	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/roles/%s/users?first=%d&max=%d", url.PathEscape(roleName), page*kcPageSize, kcPageSize)
-		status, err := a.admin(ctx, http.MethodGet, path, nil, &batch)
-		if err != nil {
+		if err := a.getRequiredList(ctx, path, label, &batch, func() bool { return batch == nil }); err != nil {
 			return nil, err
-		}
-		if status == http.StatusNotFound {
-			return nil, fmt.Errorf("keycloak: role %q users returned 404; refusing incomplete sync", roleName)
 		}
 		if page == kcMaxPages {
 			if len(batch) > 0 {
-				return nil, fmt.Errorf("keycloak: role %q users exceeded %d pages; refusing incomplete sync", roleName, kcMaxPages)
+				return nil, fmt.Errorf("keycloak: %s exceeded %d pages; refusing incomplete sync", label, kcMaxPages)
 			}
 			break
 		}
@@ -249,19 +260,16 @@ func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserR
 
 func (a *kcAdmin) listGroupMembers(ctx context.Context, groupID string) ([]kcUserRep, error) {
 	var all []kcUserRep
+	label := fmt.Sprintf("group %q members", groupID)
 	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/groups/%s/members?first=%d&max=%d", url.PathEscape(groupID), page*kcPageSize, kcPageSize)
-		status, err := a.admin(ctx, http.MethodGet, path, nil, &batch)
-		if err != nil {
+		if err := a.getRequiredList(ctx, path, label, &batch, func() bool { return batch == nil }); err != nil {
 			return nil, err
-		}
-		if status == http.StatusNotFound {
-			return nil, fmt.Errorf("keycloak: group %q members returned 404; refusing incomplete sync", groupID)
 		}
 		if page == kcMaxPages {
 			if len(batch) > 0 {
-				return nil, fmt.Errorf("keycloak: group %q members exceeded %d pages; refusing incomplete sync", groupID, kcMaxPages)
+				return nil, fmt.Errorf("keycloak: %s exceeded %d pages; refusing incomplete sync", label, kcMaxPages)
 			}
 			break
 		}
@@ -278,7 +286,7 @@ func (a *kcAdmin) listAllUsers(ctx context.Context) ([]kcUserRep, error) {
 	for page := 0; page <= kcMaxPages; page++ {
 		var batch []kcUserRep
 		path := fmt.Sprintf("/users?first=%d&max=%d", page*kcPageSize, kcPageSize)
-		if _, err := a.admin(ctx, http.MethodGet, path, nil, &batch); err != nil {
+		if err := a.getRequiredList(ctx, path, "users", &batch, func() bool { return batch == nil }); err != nil {
 			return nil, err
 		}
 		if page == kcMaxPages {

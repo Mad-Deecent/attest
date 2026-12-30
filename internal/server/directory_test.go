@@ -618,11 +618,15 @@ func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		inResident     = true
-		membership404  = false
+		fail404Path    = ""
 	)
 	kc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if fail404Path != "" && r.URL.Path == fail404Path {
+			http.NotFound(w, r)
+			return
+		}
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
@@ -633,10 +637,6 @@ func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 		case r.URL.Path == "/admin/realms/home/roles/attest-admin/users":
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
 		case r.URL.Path == "/admin/realms/home/roles/resident/users":
-			if membership404 {
-				http.NotFound(w, r)
-				return
-			}
 			if inResident {
 				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "u-maya", "email": "maya@example.com", "enabled": true}})
 			} else {
@@ -686,18 +686,20 @@ func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 		t.Fatalf("expected u-maya linked with resident role, id=%q roles=%v", mayaID, srv.rbac.Roles(mayaID))
 	}
 
-	// Membership endpoint 404 must abort sync and leave Maya's existing role untouched.
-	mu.Lock()
-	membership404 = true
-	mu.Unlock()
-	if _, err := srv.SyncDirectoryOnce(context.Background()); err == nil {
-		t.Fatalf("expected SyncDirectoryOnce to fail on membership 404")
+	// 404 on /roles, /groups, or membership lookup must abort sync and leave Maya's existing role untouched.
+	for _, p := range []string{"/admin/realms/home/roles", "/admin/realms/home/groups", "/admin/realms/home/roles/resident/users"} {
+		mu.Lock()
+		fail404Path = p
+		mu.Unlock()
+		if _, err := srv.SyncDirectoryOnce(context.Background()); err == nil {
+			t.Fatalf("expected SyncDirectoryOnce to fail on 404 at %s", p)
+		}
+		if got := srv.rbac.Roles(mayaID); len(got) != 1 || got[0] != "resident" {
+			t.Fatalf("expected resident role preserved after 404 at %s, got %v", p, got)
+		}
 	}
-	if got := srv.rbac.Roles(mayaID); len(got) != 1 || got[0] != "resident" {
-		t.Fatalf("expected resident role preserved after membership 404, got %v", got)
-	}
 	mu.Lock()
-	membership404 = false
+	fail404Path = ""
 	mu.Unlock()
 
 	// Remove Maya from the last selected group; next sync must clear her RBAC roles.

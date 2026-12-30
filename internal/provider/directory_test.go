@@ -413,46 +413,92 @@ func TestKeycloakDirectoryRejectsIncompleteTargetsAndPages(t *testing.T) {
 	}
 }
 
-func TestKeycloakDirectoryMembership404FailsClosed(t *testing.T) {
-	for _, tc := range []struct {
+func TestKeycloakDirectoryList404AndNullFailClosed(t *testing.T) {
+	endpoints := []struct {
 		name           string
-		secondPageOnly bool
+		failPath       string
+		syncAll        bool
+		selectedGroups []string
+		isGroupMember  bool
+		returnNull     bool
 	}{
-		{name: "first-page 404", secondPageOnly: false},
-		{name: "second-page 404", secondPageOnly: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
-					_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
-				case r.URL.Path == "/admin/realms/home/roles":
-					_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "resident"}})
-				case r.URL.Path == "/admin/realms/home/groups":
-					_ = json.NewEncoder(w).Encode([]map[string]any{})
-				case r.URL.Path == "/admin/realms/home/roles/resident/users":
-					if tc.secondPageOnly && r.URL.Query().Get("first") == "0" {
-						var batch []map[string]any
-						for i := 0; i < 100; i++ {
-							batch = append(batch, map[string]any{"id": "u-" + string(rune('a'+i/26)) + string(rune('a'+i%26))})
-						}
-						_ = json.NewEncoder(w).Encode(batch)
+		{name: "roles 404 page 1", failPath: "/admin/realms/home/roles", selectedGroups: []string{"resident"}},
+		{name: "roles null body", failPath: "/admin/realms/home/roles", selectedGroups: []string{"resident"}, returnNull: true},
+		{name: "groups 404 page 1", failPath: "/admin/realms/home/groups", selectedGroups: []string{"resident"}},
+		{name: "users 404 page 1", failPath: "/admin/realms/home/users", syncAll: true},
+		{name: "role users 404 page 1", failPath: "/admin/realms/home/roles/resident/users", selectedGroups: []string{"resident"}},
+		{name: "group members 404 page 1", failPath: "/admin/realms/home/groups/g-kids/members", selectedGroups: []string{"kids"}, isGroupMember: true},
+	}
+
+	makeBatch := func(prefix string) []map[string]any {
+		out := make([]map[string]any, 100)
+		for i := 0; i < 100; i++ {
+			id := prefix + "-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+			out[i] = map[string]any{"id": id, "name": id, "path": "/" + id}
+		}
+		return out
+	}
+
+	for _, ep := range endpoints {
+		for _, secondPage := range []bool{false, true} {
+			if ep.returnNull && secondPage {
+				continue
+			}
+			label := ep.name
+			if secondPage {
+				label += " (page 2)"
+			}
+			t.Run(label, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token") {
+						_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
 						return
 					}
-					http.NotFound(w, r)
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
+					if r.URL.Path == ep.failPath {
+						if secondPage && r.URL.Query().Get("first") == "0" {
+							_ = json.NewEncoder(w).Encode(makeBatch("p1"))
+							return
+						}
+						if ep.returnNull {
+							_, _ = w.Write([]byte("null"))
+							return
+						}
+						http.NotFound(w, r)
+						return
+					}
+					switch r.URL.Path {
+					case "/admin/realms/home/roles":
+						_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "resident"}})
+					case "/admin/realms/home/groups":
+						if ep.isGroupMember {
+							_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "g-kids", "name": "kids", "path": "/kids"}})
+						} else {
+							_ = json.NewEncoder(w).Encode([]map[string]any{})
+						}
+					case "/admin/realms/home/users":
+						_ = json.NewEncoder(w).Encode([]map[string]any{})
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
 
-			kd := KeycloakDirectory{
-				BaseURL: srv.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
-				SelectedGroups: []string{"resident"}, Client: srv.Client(),
-			}
-			if _, err := kd.Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "404") {
-				t.Fatalf("expected 404 failure on %s, got %v", tc.name, err)
-			}
-		})
+				kd := KeycloakDirectory{
+					BaseURL: srv.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
+					SyncAllGroups: ep.syncAll, SelectedGroups: ep.selectedGroups, Client: srv.Client(),
+				}
+				_, err := kd.Snapshot(context.Background())
+				if err == nil {
+					t.Fatalf("expected Snapshot to fail closed on %s", label)
+				}
+				want := "404"
+				if ep.returnNull {
+					want = "null"
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("expected error containing %q on %s, got %v", want, label, err)
+				}
+			})
+		}
 	}
 }
