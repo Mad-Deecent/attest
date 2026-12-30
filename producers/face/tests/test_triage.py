@@ -222,6 +222,45 @@ def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, 
     assert not store.pending_path.exists()
 
 
+def test_merge_cleanup_failure_retries_across_restart_and_rejects_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    ref_id, _, _ = store.add_sample("src-m", v1, "test-model", status="unrecognized", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    assert ref_id
+
+    def _fail_delete(key: str) -> bool:
+        raise OSError("delete boom")
+
+    def _fail_prefix(prefix: str) -> int:
+        raise OSError("prefix boom")
+
+    monkeypatch.setattr(blobs, "delete", _fail_delete)
+    monkeypatch.setattr(blobs, "delete_prefix", _fail_prefix)
+    with pytest.raises(OSError):
+        store.merge("src-m", "tgt-orig", blob_store=blobs)
+    assert blobs.get(f"src-m/{ref_id}.jpg") is not None
+    assert store.pending_path.exists()
+    assert store.pending_merges_path.exists()
+
+    # Reopen fresh Store + fresh BlobStore (simulating restart with cleanup recovered).
+    reopened = Store(tmp_path)
+    fresh_blobs = LocalDiskBlobStore(tmp_path / "refs")
+
+    # Conflicting destination must raise ValueError instead of returning None.
+    with pytest.raises(ValueError, match="different target"):
+        reopened.merge("src-m", "tgt-other", blob_store=fresh_blobs)
+    assert fresh_blobs.get(f"src-m/{ref_id}.jpg") is not None
+
+    # Same-target retry drains pending cleanup, removes source crop, and replays original result.
+    res = reopened.merge("src-m", "tgt-orig", blob_store=fresh_blobs)
+    assert res == (ref_id, 1)
+    assert fresh_blobs.get(f"src-m/{ref_id}.jpg") is None
+    assert fresh_blobs.get(f"tgt-orig/{ref_id}.jpg") is not None
+    assert not reopened.pending_path.exists()
+    assert not reopened.pending_merges_path.exists()
+
+
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")

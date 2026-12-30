@@ -138,8 +138,39 @@ class Store:
         self.dir = Path(data_dir).expanduser()
         self.path = self.dir / "faceprints.json"
         self.pending_path = self.dir / "pending_blob_deletes.json"
+        self.pending_merges_path = self.dir / "pending_merges.json"
         self.lock_path = self.dir / ".faceprints.lock"
         self._lock = threading.Lock()
+
+    def _read_pending_merges(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self.pending_merges_path.read_text())
+            return raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            return {}
+
+    def _write_pending_merges(self, items: dict[str, dict[str, Any]]) -> None:
+        if not items:
+            try:
+                self.pending_merges_path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        self._ensure_dir()
+        fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".pending-merges-", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(items, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.pending_merges_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _read_pending(self) -> list[dict[str, str]]:
         try:
@@ -409,6 +440,20 @@ class Store:
         to_delete: list[str] = []
         written_keys: list[str] = []
         with self._lock, self._file_lock():
+            pending_merges = self._read_pending_merges()
+            if source_id in pending_merges:
+                pm = pending_merges[source_id]
+                if pm.get("targetId") != target_id:
+                    raise ValueError(
+                        f"source {source_id!r} has a pending merge into a different target {pm.get('targetId')!r}"
+                    )
+                if blob_store is not None:
+                    self._cleanup_blobs(blob_store, [], prefix=source_id)
+                del pending_merges[source_id]
+                self._write_pending_merges(pending_merges)
+                pref = str(pm.get("primaryRef") or "")
+                return (pref or None), int(pm.get("snapshotCount", 0))
+
             data = self._read()
             src_raw = data.get(source_id)
             if src_raw is None:
@@ -470,21 +515,35 @@ class Store:
                     "refs": [r.to_json() for r in kept],
                 }
                 del data[source_id]
+                primary = _primary_ref_obj(kept)
+                total = len(kept)
+                if blob_store is not None:
+                    pending_merges[source_id] = {
+                        "targetId": target_id,
+                        "primaryRef": primary.ref_id if primary else "",
+                        "snapshotCount": total,
+                    }
+                    self._write_pending_merges(pending_merges)
                 self._write(data)
             except Exception:
                 if blob_store is not None:
+                    if source_id in pending_merges:
+                        del pending_merges[source_id]
+                        self._write_pending_merges(pending_merges)
                     for wk in written_keys:
                         try:
                             blob_store.delete(wk)
                         except OSError:
                             pass
                 raise
-            primary = _primary_ref_obj(kept)
-            total = len(kept)
 
         if blob_store is not None:
             with self._lock, self._file_lock():
                 self._cleanup_blobs(blob_store, to_delete, prefix=source_id)
+                pending_merges = self._read_pending_merges()
+                if source_id in pending_merges:
+                    del pending_merges[source_id]
+                    self._write_pending_merges(pending_merges)
         return (primary.ref_id if primary else None), total
 
     def get(self, identity: str) -> Faceprint | None:

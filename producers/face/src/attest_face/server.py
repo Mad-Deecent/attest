@@ -251,6 +251,8 @@ class TriggerService:
                     blob_store=self.processor.blob_store,
                     max_refs=self.processor.max_refs_per_identity,
                 )
+        except ValueError as e:
+            return 409, {"error": str(e)}
         except OSError as e:
             log.error("merge failed for %s -> %s: %s", source_id, target_id, e)
             return 500, {"error": "merge cleanup failed; retry to finish removing old crops"}
