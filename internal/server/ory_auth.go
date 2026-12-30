@@ -187,9 +187,25 @@ func consentRedirectURI(rawURL string, registered []string) string {
 	return got
 }
 
+func hasPromptConsent(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	for _, rawPrompt := range u.Query()["prompt"] {
+		if slices.Contains(strings.Fields(rawPrompt), "consent") {
+			return true
+		}
+	}
+	return false
+}
+
 var firstPartyScopes = []string{"openid", "profile", "email"}
 
 func (l *live) isFirstPartyConsent(req provider.HydraConsentRequest) bool {
+	if hasPromptConsent(req.RequestURL) {
+		return false
+	}
 	if l.oidc == nil || l.oidc.cfg.ClientID == "" || l.public == nil {
 		return false
 	}
@@ -362,14 +378,16 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firstParty := l.isFirstPartyConsent(req)
-	if req.Skip || firstParty {
+	// Hydra v26.2.0 computes req.Skip from scopes only, not audiences; require
+	// interactive consent whenever a non-empty audience is requested.
+	skipAllowed := req.Skip && len(req.RequestedAccessTokenAudience) == 0 && !hasPromptConsent(req.RequestURL)
+	if skipAllowed || firstParty {
 		grantScopes := req.RequestedScope
-		grantAud := req.RequestedAccessTokenAudience
+		var grantAud []string
 		if firstParty {
 			grantScopes = slices.DeleteFunc(slices.Clone(req.RequestedScope), func(sc string) bool {
 				return !slices.Contains(firstPartyScopes, sc)
 			})
-			grantAud = nil
 		}
 		redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
 			GrantScope:               grantScopes,

@@ -497,10 +497,25 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 		t.Fatalf("expected concurrent tab 2 consent reject, got %d reject=%q", resp.StatusCode, rej)
 	}
 
-	// 5. Skipped consent grants all requested scopes including email.
+	// 5. Skipped consent with no audience grants all requested scopes including email.
+	// When an audience is requested, Hydra's scope-only req.Skip must NOT bypass consent.
 	f.mu.Lock()
 	f.consentSkip = true
+	f.consentAudiences = []string{"new-api"}
+	mutsBeforeSkipAud := f.hydraMutations
 	f.mu.Unlock()
+	respAud, err := client.Get(base + "/auth/consent?consent_challenge=cc-skip-aud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAud.Body.Close()
+	f.mu.Lock()
+	mutsAfterSkipAud := f.hydraMutations
+	f.consentAudiences = nil
+	f.mu.Unlock()
+	if respAud.StatusCode != http.StatusOK || mutsAfterSkipAud != mutsBeforeSkipAud {
+		t.Fatalf("expected req.Skip with non-empty audience to require interactive consent (200, 0 accepts), got %d muts=%d->%d", respAud.StatusCode, mutsBeforeSkipAud, mutsAfterSkipAud)
+	}
 	resp, err = client.Get(base + "/auth/consent?consent_challenge=cc-skip")
 	if err != nil {
 		t.Fatal(err)
@@ -508,6 +523,7 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	resp.Body.Close()
 	f.mu.Lock()
 	skipID, _ := f.lastAccept["id_token"].(map[string]any)
+	f.consentAudiences = []string{"attest"}
 	f.mu.Unlock()
 	if resp.StatusCode != http.StatusFound || skipID["email"] != "maya@example.com" {
 		t.Fatalf("expected skipped consent to include email claim, got %d %+v", resp.StatusCode, skipID)
@@ -711,17 +727,21 @@ func TestOryAuthFirstPartyConsentAutoSkipped(t *testing.T) {
 		redirects []string
 		scopes    []string
 		audiences []string
+		reqURL    string
 	}{
-		{"unowned", nil, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, nil},
-		{"foreign_callback", map[string]any{"managed_by": "attest"}, []string{"https://evil.example.com/cb"}, []string{"openid", "profile"}, nil},
-		{"extra_scope", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "admin:all"}, nil},
-		{"unexpected_audience", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, []string{"other-api"}},
+		{"unowned", nil, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, nil, ""},
+		{"foreign_callback", map[string]any{"managed_by": "attest"}, []string{"https://evil.example.com/cb"}, []string{"openid", "profile"}, nil, ""},
+		{"extra_scope", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "admin:all"}, nil, ""},
+		{"unexpected_audience", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, []string{"other-api"}, ""},
+		{"prompt_consent", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, nil, "https://hydra.example.com/oauth2/auth?prompt=consent"},
+		{"prompt_login_consent", map[string]any{"managed_by": "attest"}, []string{base + "/enroll/callback"}, []string{"openid", "profile"}, nil, "https://hydra.example.com/oauth2/auth?prompt=login+consent"},
 	} {
 		f.mu.Lock()
 		f.consentMetadata = tc.metadata
 		f.consentRedirects = tc.redirects
 		f.consentScope = tc.scopes
 		f.consentAudiences = tc.audiences
+		f.consentRequestURL = tc.reqURL
 		mutsBefore := f.hydraMutations
 		f.mu.Unlock()
 		r, err := client.Get(base + "/auth/consent?consent_challenge=cc-no-skip-" + tc.name)
@@ -743,6 +763,7 @@ func TestOryAuthFirstPartyConsentAutoSkipped(t *testing.T) {
 	f.consentRedirects = []string{base + "/enroll/callback"}
 	f.consentScope = []string{"openid", "profile", "email"}
 	f.consentAudiences = nil
+	f.consentRequestURL = ""
 	f.kratosErr = http.StatusInternalServerError
 	mutsBefore := f.hydraMutations
 	f.mu.Unlock()
