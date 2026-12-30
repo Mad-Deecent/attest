@@ -114,19 +114,19 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   await expect(page.getByRole('link', { name: /Continue with your account/i })).toBeVisible();
   await page.getByRole('link', { name: /Continue with your account/i }).click();
 
-  // Wait specifically for either the Kratos login form or the authenticated Policy heading
-  // (never startsWith('/console/'), which would also match '/console/sign-in').
+  // Wait specifically for either the Kratos login form or the authenticated console home
+  // heading ("Presence" — app.js routes /console/ to /console/presence).
   const loginInput = page.locator('input[name="identifier"]');
-  const policyHeading = page.getByRole('heading', { name: 'Policy' });
-  await expect(loginInput.or(policyHeading)).toBeVisible();
+  const presenceHeading = page.getByRole('heading', { name: 'Presence' });
+  await expect(loginInput.or(presenceHeading)).toBeVisible();
   if (await loginInput.isVisible()) {
     await loginInput.fill(ADMIN_EMAIL);
     await page.locator('input[name="password"]').fill(ADMIN_PASSWORD);
     await page.locator('button[type="submit"]').click();
   }
 
-  await expect(policyHeading).toBeVisible();
-  await expect(page).toHaveURL(/\/console\/(policy|$)/);
+  await expect(presenceHeading).toBeVisible();
+  await expect(page).toHaveURL(/\/console\/presence$/);
   const sessionRes2 = await page.evaluate(async () => {
     const r = await fetch('/v1/console/session');
     return { status: r.status, body: await r.json() };

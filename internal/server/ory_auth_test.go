@@ -516,6 +516,23 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	if respAud.StatusCode != http.StatusOK || mutsAfterSkipAud != mutsBeforeSkipAud {
 		t.Fatalf("expected req.Skip with non-empty audience to require interactive consent (200, 0 accepts), got %d muts=%d->%d", respAud.StatusCode, mutsBeforeSkipAud, mutsAfterSkipAud)
 	}
+	f.mu.Lock()
+	f.consentAudiences = nil
+	f.consentRequestURL = "https://hydra.example.com/oauth2/auth?prompt=consent"
+	mutsBeforeSkipPrompt := f.hydraMutations
+	f.mu.Unlock()
+	respPrompt, err := client.Get(base + "/auth/consent?consent_challenge=cc-skip-prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respPrompt.Body.Close()
+	f.mu.Lock()
+	mutsAfterSkipPrompt := f.hydraMutations
+	f.consentRequestURL = "https://hydra.example.com/oauth2/auth?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback"
+	f.mu.Unlock()
+	if respPrompt.StatusCode != http.StatusOK || mutsAfterSkipPrompt != mutsBeforeSkipPrompt {
+		t.Fatalf("expected req.Skip with prompt=consent to require interactive consent (200, 0 accepts), got %d muts=%d->%d", respPrompt.StatusCode, mutsBeforeSkipPrompt, mutsAfterSkipPrompt)
+	}
 	resp, err = client.Get(base + "/auth/consent?consent_challenge=cc-skip")
 	if err != nil {
 		t.Fatal(err)
