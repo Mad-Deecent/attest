@@ -310,16 +310,30 @@ func TestStreamEventDemotionBarrierPreventsResurrection(t *testing.T) {
 		})
 	}()
 
-	<-paused
+	select {
+	case <-paused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream callback to reach barrier")
+	}
 	// Demote to shadow while the active stream callback is paused right before settingsMu.
 	if r := call(http.MethodPost, "/v1/integrations/protect-bar/shadow", nil); r.Code != http.StatusOK {
 		t.Fatalf("shadow: %d %s", r.Code, r.Body.String())
 	}
 	close(release)
-	<-done
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream callback to finish")
+	}
 
+	presRec := call(http.MethodGet, "/v1/presence", nil)
+	if presRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/presence: %d %s", presRec.Code, presRec.Body.String())
+	}
 	var pres []presenceView
-	_ = json.Unmarshal(call(http.MethodGet, "/v1/presence", nil).Body.Bytes(), &pres)
+	if err := json.Unmarshal(presRec.Body.Bytes(), &pres); err != nil {
+		t.Fatalf("decode presence: %v (%s)", err, presRec.Body.String())
+	}
 	if len(pres) != 0 {
 		t.Fatalf("in-flight stream event resurrected live presence after demotion: %+v", pres)
 	}
@@ -383,7 +397,11 @@ func TestWebhookAliasRemovalBarrierPreventsStaleIdentity(t *testing.T) {
 		recCh <- w
 	}()
 
-	<-paused
+	select {
+	case <-paused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook handler to reach barrier")
+	}
 	// Remove alias alignment for "Natalie" while webhook is paused right before settingsMu.
 	if r := call(http.MethodPut, "/v1/integrations/protect-wh-bar/aliases", map[string]any{
 		"aliases": []integration.SourceAlias{{SourceLabel: "Natalie", IdentityID: ""}},
@@ -391,13 +409,24 @@ func TestWebhookAliasRemovalBarrierPreventsStaleIdentity(t *testing.T) {
 		t.Fatalf("clear alias: %d %s", r.Code, r.Body.String())
 	}
 	close(release)
-	res := <-recCh
+	var res *httptest.ResponseRecorder
+	select {
+	case res = <-recCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook handler to finish")
+	}
 	if res.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d %s", res.Code, res.Body.String())
 	}
 
+	presRec := call(http.MethodGet, "/v1/presence", nil)
+	if presRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/presence: %d %s", presRec.Code, presRec.Body.String())
+	}
 	var pres []presenceView
-	_ = json.Unmarshal(call(http.MethodGet, "/v1/presence", nil).Body.Bytes(), &pres)
+	if err := json.Unmarshal(presRec.Body.Bytes(), &pres); err != nil {
+		t.Fatalf("decode presence: %v (%s)", err, presRec.Body.String())
+	}
 	if len(pres) != 1 || pres[0].Leading != nil || pres[0].State != "unknown" {
 		t.Fatalf("stale webhook published removed alias identity: %+v", pres)
 	}

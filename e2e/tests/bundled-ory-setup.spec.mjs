@@ -238,8 +238,11 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   const emitShadow = await postSelfSignedControl(`${PROTECT_HOST}/__control/emit-event`);
   expect(emitShadow).toBe(200);
   await expect(page.locator('.detail', { hasText: 'Recent shadow events' })).toBeVisible();
-  await expect(page.locator('.detail', { hasText: 'great-room' })).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator('.detail', { hasText: 'stream' }).first()).toBeVisible();
+  const shadowRow = page.locator('.detail .sec', { hasText: 'Recent shadow events' }).locator('tbody tr');
+  await expect(shadowRow).toHaveCount(1, { timeout: 10_000 });
+  await expect(shadowRow).toContainText('stream');
+  await expect(shadowRow).toContainText('great-room');
+  await expect(shadowRow).toContainText('face');
 
   const presDuringShadow = await page.evaluate(async () => (await fetch('/v1/presence')).json());
   expect(presDuringShadow).toEqual([]);
