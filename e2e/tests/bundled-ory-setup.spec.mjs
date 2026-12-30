@@ -251,12 +251,21 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
 
   await expect.poll(async () => {
     const pres = await page.evaluate(async () => (await fetch('/v1/presence')).json());
-    return Array.isArray(pres) ? pres.length : 0;
-  }, { timeout: 10_000 }).toBeGreaterThan(0);
+    return Array.isArray(pres) && pres.some((p) => p.zone === 'great-room' && String(p.subject || '').startsWith('unifi-protect/cam-living/'));
+  }, { timeout: 10_000 }).toBe(true);
 
   await page.getByRole('link', { name: 'Presence' }).click();
   await expect(page.getByRole('heading', { name: 'Presence' })).toBeVisible();
   await expect(page.locator('#main', { hasText: 'great-room' })).toBeVisible();
+
+  // Demote back to shadow and verify retired source evidence disappears from Presence.
+  await page.getByRole('link', { name: 'Sensors & Integrations' }).click();
+  await page.getByRole('button', { name: 'Move to shadow' }).click();
+  await expect(page.locator('.detail .pill.live', { hasText: 'shadow' })).toBeVisible();
+  await expect.poll(async () => {
+    const pres = await page.evaluate(async () => (await fetch('/v1/presence')).json());
+    return Array.isArray(pres) ? pres.length : -1;
+  }, { timeout: 10_000 }).toBe(0);
 
   expect(cspViolations, `CSP violations detected in Protect flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
   expect(pageErrors, `Page errors detected in Protect flow: ${pageErrors.join(' | ')}`).toEqual([]);

@@ -165,6 +165,19 @@ func TestSupervisedProtectStreamShadowPromoteReconnectAndDelete(t *testing.T) {
 		st := srv.streams.status("protect-1", true)
 		return st != nil && st.State == integration.StreamStopped
 	}, "expected worker stopped after delete")
+
+	// Stale generation callback fired after delete MUST NOT resurrect live evidence.
+	srv.ingestStreamEvent("protect-1", 1, integration.StreamEvent{
+		EventID:    "stale-after-delete",
+		DeviceID:   "cam-living",
+		Kind:       "face",
+		ObservedAt: time.Now(),
+	})
+	var afterDeletePres []presenceView
+	_ = json.Unmarshal(call(http.MethodGet, "/v1/presence", nil).Body.Bytes(), &afterDeletePres)
+	if len(afterDeletePres) != 0 {
+		t.Fatalf("stale stream event resurrected presence after delete: %+v", afterDeletePres)
+	}
 }
 
 func TestWebhookStaticTokenAuthAndAliasAutoSurface(t *testing.T) {

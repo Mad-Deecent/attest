@@ -101,16 +101,16 @@ func (s *Server) streamWatcherFor(kind string) (integration.StreamWatcher, bool)
 }
 
 // reconcileStreams ensures the running worker set matches live settings.
-// Safe to call before StartStreams (no-op when parentCtx is nil).
+// Snapshotting settings under m.mu prevents an older reconciliation from
+// overwriting a newer worker set. Safe to call before StartStreams.
 func (s *Server) reconcileStreams() {
 	m := s.streams
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	parentCtx := m.parentCtx
-	m.mu.Unlock()
-	if parentCtx == nil || parentCtx.Err() != nil {
+	defer m.mu.Unlock()
+	if m.parentCtx == nil || m.parentCtx.Err() != nil {
 		return
 	}
 
@@ -124,12 +124,6 @@ func (s *Server) reconcileStreams() {
 			continue
 		}
 		desired[ig.ID] = ig
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.parentCtx == nil || m.parentCtx.Err() != nil {
-		return
 	}
 
 	// Cancel removed or changed workers.
@@ -302,25 +296,41 @@ func (s *Server) ingestStreamEvent(integrationID string, gen uint64, ev integrat
 	if !s.streams.isCurrent(integrationID, gen) {
 		return
 	}
+	now := s.now()
+	// Pre-parse once to discover any unseen personal label before taking settingsMu
+	// for final observation (recordObservedAlias acquires settingsMu internally).
+	preIgs := s.cur().settings.Integrations
+	preIdx := slices.IndexFunc(preIgs, func(x integration.Integration) bool { return x.ID == integrationID })
+	if preIdx < 0 || !preIgs[preIdx].TracksDevice(ev.DeviceID) {
+		return
+	}
+	if prePE, ok := integration.BuildStreamParsedEvent(preIgs[preIdx], ev, now); ok && prePE.SourceLabel != "" {
+		s.recordObservedAlias(integrationID, prePE.SourceLabel, prePE.RawScore, now)
+	}
+
+	// Final eligibility check + Fusion observation are serialized with
+	// shadowIntegration / deleteIntegration under settingsMu so a stale callback
+	// can never resurrect evidence after RetireSource.
+	s.settingsMu.Lock()
+	if !s.streams.isCurrent(integrationID, gen) {
+		s.settingsMu.Unlock()
+		return
+	}
 	igs := s.cur().settings.Integrations
 	idx := slices.IndexFunc(igs, func(x integration.Integration) bool { return x.ID == integrationID })
 	if idx < 0 {
+		s.settingsMu.Unlock()
 		return
 	}
 	ig := igs[idx]
 	if !ig.TracksDevice(ev.DeviceID) {
+		s.settingsMu.Unlock()
 		return
 	}
-	now := s.now()
 	pe, ok := integration.BuildStreamParsedEvent(ig, ev, now)
 	if !ok {
+		s.settingsMu.Unlock()
 		return
-	}
-	if !s.streams.isCurrent(integrationID, gen) {
-		return
-	}
-	if pe.SourceLabel != "" {
-		s.recordObservedAlias(ig.ID, pe.SourceLabel, pe.RawScore, now)
 	}
 	if ig.Mode != integration.ModeActive {
 		s.shadowLog.Record(integration.ShadowRecord{
@@ -337,11 +347,14 @@ func (s *Server) ingestStreamEvent(integrationID string, gen uint64, ev integrat
 			LLR:           pe.LLR,
 			Aligned:       pe.Aligned,
 		})
+		s.settingsMu.Unlock()
 		s.streams.recordEvent(integrationID, gen, now, true)
 		return
 	}
-	if err := s.fusion.Observe(pe.Evidence); err != nil {
-		log.Printf("stream %s: observe error: %v", ig.ID, err)
+	obsErr := s.fusion.Observe(pe.Evidence)
+	s.settingsMu.Unlock()
+	if obsErr != nil {
+		log.Printf("stream %s: observe error: %v", ig.ID, obsErr)
 		return
 	}
 	s.streams.recordEvent(integrationID, gen, now, false)

@@ -360,7 +360,8 @@ func (s *Server) updateIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 
 func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
-	if _, ok := s.update(w, func(st *Settings) error {
+	s.settingsMu.Lock()
+	_, ok := s.updateLocked(w, func(st *Settings) error {
 		next := slices.Clone(st.Integrations)
 		idx := slices.IndexFunc(next, func(x integration.Integration) bool { return x.ID == id })
 		if idx < 0 {
@@ -368,11 +369,15 @@ func (s *Server) deleteIntegration(w http.ResponseWriter, r *http.Request, _ Pri
 		}
 		st.Integrations = slices.Delete(next, idx, idx+1)
 		return nil
-	}); !ok {
+	}, false)
+	if ok {
+		s.fusion.RetireSource(id)
+	}
+	s.settingsMu.Unlock()
+	if !ok {
 		return
 	}
 	s.discovery.Delete(id)
-	s.fusion.RetireSource(id)
 	s.reconcileStreams()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -389,15 +394,31 @@ func (s *Server) promoteIntegration(w http.ResponseWriter, r *http.Request, _ Pr
 }
 
 func (s *Server) shadowIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
-	ig, ok := s.mutateIntegration(w, r.PathValue("id"), func(cur *integration.Integration) error {
-		cur.Mode = integration.ModeShadow
+	id := r.PathValue("id")
+	var updated integration.Integration
+	s.settingsMu.Lock()
+	_, ok := s.updateLocked(w, func(st *Settings) error {
+		next := slices.Clone(st.Integrations)
+		idx := slices.IndexFunc(next, func(x integration.Integration) bool { return x.ID == id })
+		if idx < 0 {
+			return statusError{http.StatusNotFound, "no such integration"}
+		}
+		ig := next[idx]
+		ig.Mode = integration.ModeShadow
+		ig.UpdatedAt = s.now()
+		next[idx] = ig
+		st.Integrations = next
+		updated = ig
 		return nil
-	})
+	}, false)
+	if ok {
+		s.fusion.RetireSource(id)
+	}
+	s.settingsMu.Unlock()
 	if !ok {
 		return
 	}
-	s.fusion.RetireSource(ig.ID)
-	reply(w, http.StatusOK, s.toIntegrationView(ig))
+	reply(w, http.StatusOK, s.toIntegrationView(updated))
 }
 
 func (s *Server) probeIntegration(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -779,6 +800,16 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 	if pe.SourceLabel != "" {
 		s.recordObservedAlias(ig.ID, pe.SourceLabel, pe.RawScore, now)
 	}
+	// Serialize final eligibility check and observation against shadow/delete retirement.
+	s.settingsMu.Lock()
+	curIgs := s.cur().settings.Integrations
+	curIdx := slices.IndexFunc(curIgs, func(x integration.Integration) bool { return x.ID == id })
+	if curIdx < 0 {
+		s.settingsMu.Unlock()
+		fail(w, http.StatusNotFound, "no such integration")
+		return
+	}
+	ig = curIgs[curIdx]
 	if ig.Mode != integration.ModeActive {
 		s.shadowLog.Record(integration.ShadowRecord{
 			IntegrationID: ig.ID,
@@ -794,6 +825,7 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 			LLR:           pe.LLR,
 			Aligned:       pe.Aligned,
 		})
+		s.settingsMu.Unlock()
 		reply(w, http.StatusAccepted, map[string]any{
 			"status":  "shadow",
 			"aligned": pe.Aligned,
@@ -802,8 +834,10 @@ func (s *Server) ingestWebhook(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := s.fusion.Observe(pe.Evidence); err != nil {
-		fail(w, http.StatusBadRequest, err.Error())
+	obsErr := s.fusion.Observe(pe.Evidence)
+	s.settingsMu.Unlock()
+	if obsErr != nil {
+		fail(w, http.StatusBadRequest, obsErr.Error())
 		return
 	}
 	reply(w, http.StatusAccepted, map[string]any{

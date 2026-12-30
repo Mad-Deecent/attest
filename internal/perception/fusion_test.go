@@ -240,3 +240,34 @@ func TestRetirement(t *testing.T) {
 		t.Fatalf("a retired subject has no belief: %+v", b)
 	}
 }
+
+func TestOrphanedZonesReclaimedOnExpiryAndRetireSource(t *testing.T) {
+	f := NewFusion(DefaultConfig(), enrolled)
+	for i := 0; i < 50; i++ {
+		e := evidence("motion-"+string(rune('a'+i%26))+string(rune('0'+i/26)), "motion", "protect-1", t0.Add(time.Duration(i)*time.Second))
+		e.Subject.Zone = "hallway"
+		e.ExpiresAt = e.ObservedAt.Add(10 * time.Second)
+		observe(t, f, e)
+	}
+	// After advancing past expiry and observing one more event, orphaned zones are pruned automatically.
+	late := evidence("motion-final", "motion", "protect-1", t0.Add(5*time.Minute))
+	late.Subject.Zone = "kitchen"
+	late.ExpiresAt = late.ObservedAt.Add(10 * time.Second)
+	observe(t, f, late)
+
+	f.mu.Lock()
+	zoneCount := len(f.zones)
+	f.mu.Unlock()
+	if zoneCount != 1 {
+		t.Fatalf("expected only 1 live zone after expiry prune, got %d", zoneCount)
+	}
+
+	// RetireSource reclaims the remaining orphaned zone immediately.
+	f.RetireSource("protect-1")
+	f.mu.Lock()
+	zoneCount = len(f.zones)
+	f.mu.Unlock()
+	if zoneCount != 0 {
+		t.Fatalf("expected 0 zones after RetireSource, got %d", zoneCount)
+	}
+}

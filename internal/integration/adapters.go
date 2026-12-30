@@ -161,7 +161,15 @@ func ParseProtectAlarmWebhook(ig Integration, body []byte, now time.Time) (Parse
 		if kind == "" {
 			kind = strings.ToLower(strings.TrimSpace(tr.Type))
 		}
-		if kind != "" && kind != "face" && !strings.Contains(kind, "face") {
+		// Require an explicit face trigger kind. Missing kinds never produce
+		// identity evidence, and explicit negative kinds (e.g. face_unknown)
+		// emit anonymous face evidence only — never falling back to alarm.name.
+		explicitNegative := false
+		switch kind {
+		case "face", "face_recognized", "face_known":
+		case "face_unknown", "face_unrecognized":
+			explicitNegative = true
+		default:
 			continue
 		}
 		device := strings.TrimSpace(tr.Device)
@@ -171,18 +179,27 @@ func ParseProtectAlarmWebhook(ig Integration, body []byte, now time.Time) (Parse
 		if device == "" {
 			return ParsedEvent{}, false, nil
 		}
+		rawLabel := strings.ToLower(strings.TrimSpace(tr.Label))
+		rawValue := strings.ToLower(strings.TrimSpace(tr.Value))
+		if rawLabel == "unknown" || rawLabel == "unrecognized" || rawLabel == "false" ||
+			rawValue == "unknown" || rawValue == "unrecognized" || rawValue == "false" {
+			explicitNegative = true
+		}
 		label := ""
-		if cand := strings.TrimSpace(tr.Label); !IsGenericFaceLabel(cand) {
-			label = cand
-		} else if cand := strings.TrimSpace(tr.Value); !IsGenericFaceLabel(cand) {
-			label = cand
-		} else if alarmName != "" && !IsGenericFaceLabel(alarmName) {
-			// Match alarm.name ONLY if it already exists in configured aliases;
-			// never invent aliases from generic alarm names like "Front Door - Known Face".
-			for _, a := range ig.Aliases {
-				if a.SourceLabel == alarmName {
-					label = alarmName
-					break
+		if !explicitNegative {
+			if cand := strings.TrimSpace(tr.Label); !IsGenericFaceLabel(cand) {
+				label = cand
+			} else if cand := strings.TrimSpace(tr.Value); !IsGenericFaceLabel(cand) {
+				label = cand
+			} else if alarmName != "" && !IsGenericFaceLabel(alarmName) {
+				// Match alarm.name ONLY on positive triggers when no explicit
+				// unknown/negative signal was present and the name matches an
+				// existing configured alias.
+				for _, a := range ig.Aliases {
+					if a.SourceLabel == alarmName {
+						label = alarmName
+						break
+					}
 				}
 			}
 		}

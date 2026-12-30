@@ -132,4 +132,28 @@ func TestParseProtectAlarmWebhookShapes(t *testing.T) {
 	if err != nil || !ok || pe.SourceLabel != "Alice" || pe.IdentityID != "id-alice" || !pe.Aligned {
 		t.Fatalf("expected alarm.name alias match for Alice, got ok=%v err=%v %+v", ok, err, pe)
 	}
+
+	// 4. Negative / unknown signal with alarm named "Alice" MUST NEVER attribute Alice.
+	for _, raw := range []string{
+		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face","value":"unknown"}]}}`,
+		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"type":"face_unknown","value":"Alice"}]}}`,
+		`{"alarm":{"name":"Alice","sources":[{"device":"cam-front"}],"triggers":[{"key":"face","label":"unrecognized"}]}}`,
+	} {
+		pe, ok, err = ParseProtectAlarmWebhook(ig, []byte(raw), now)
+		if err != nil || !ok || pe.SourceLabel != "" || pe.IdentityID != "" || len(pe.Evidence.Candidates) != 0 {
+			t.Fatalf("negative trigger MUST NOT match Alice for %s: ok=%v err=%v %+v", raw, ok, err, pe)
+		}
+	}
+
+	// 5. Missing trigger kind MUST be ignored even if alarm.name matches an alias.
+	pe, ok, err = ParseProtectAlarmWebhook(ig, []byte(`{
+		"alarm": {
+			"name": "Alice",
+			"sources": [{"device": "cam-front"}],
+			"triggers": [{"value": "Alice"}]
+		}
+	}`), now)
+	if err != nil || ok {
+		t.Fatalf("missing trigger kind must be ignored, got ok=%v err=%v %+v", ok, err, pe)
+	}
 }

@@ -142,7 +142,8 @@ type Population interface {
 type slot struct{ subject, modality, source string }
 
 type Fusion struct {
-	mu      sync.Mutex
+	mu        sync.Mutex
+	lastPrune time.Time
 	cfg     Config
 	pop     Population
 	records map[slot]Evidence
@@ -195,6 +196,14 @@ func (f *Fusion) Observe(e Evidence) error {
 	if e.Subject.Zone != "" {
 		f.zones[e.Subject.Key] = e.Subject.Zone
 	}
+	// Periodically reclaim expired records and orphaned zone metadata even
+	// when no reader polls Current/Beliefs.
+	if f.lastPrune.IsZero() || e.ObservedAt.Sub(f.lastPrune) >= 15*time.Second {
+		if e.ObservedAt.After(f.lastPrune) {
+			f.lastPrune = e.ObservedAt
+		}
+		f.prune(f.lastPrune)
+	}
 	return nil
 }
 
@@ -239,7 +248,7 @@ func (f *Fusion) RetireSubject(key string) {
 	delete(f.zones, key)
 }
 
-// RetireSource drops all evidence from one producer.
+// RetireSource drops all evidence from one producer and reclaims orphaned zones.
 func (f *Fusion) RetireSource(source string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -248,6 +257,7 @@ func (f *Fusion) RetireSource(source string) {
 			delete(f.records, s)
 		}
 	}
+	f.pruneOrphanedZones()
 }
 
 // RetireIdentity removes a deleted identity from all live evidence.
@@ -305,6 +315,26 @@ func (f *Fusion) prune(now time.Time) {
 	for pair, a := range f.assocs {
 		if !a.ExpiresAt.After(now) {
 			delete(f.assocs, pair)
+		}
+	}
+	f.pruneOrphanedZones()
+}
+
+func (f *Fusion) pruneOrphanedZones() {
+	if len(f.zones) == 0 {
+		return
+	}
+	active := make(map[string]bool, len(f.records))
+	for s := range f.records {
+		active[s.subject] = true
+	}
+	for pair := range f.assocs {
+		active[pair[0]] = true
+		active[pair[1]] = true
+	}
+	for k := range f.zones {
+		if !active[k] {
+			delete(f.zones, k)
 		}
 	}
 }
