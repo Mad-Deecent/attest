@@ -13,7 +13,7 @@ const KEY_CHANGES = 'attest.setup.changes';
 /**
  * @typedef {{ step: number, code: string, address: string, busy: boolean, error: string, settings: any,
  *   form: pf.FormState, reconnect: boolean, finished: boolean,
- *   adminStatus: any, adminLoading: boolean, adminCheckedFor: string,
+ *   adminStatus: any, adminLoading: boolean, adminCheckedFor: string, adminStatusFor: string, adminSeq: number,
  *   adminForm: { email: string, firstName: string, lastName: string, password: string, confirm: string, busy: boolean, error: string, createdEmail: string } }} SetupState
  */
 
@@ -31,7 +31,7 @@ export async function setupFlow(app) {
   const s = {
     step: 1, code: '', address: '', busy: false, error: '', settings: null,
     form: pf.blank(null), reconnect: false, finished: false,
-    adminStatus: null, adminLoading: false, adminCheckedFor: '',
+    adminStatus: null, adminLoading: false, adminCheckedFor: '', adminStatusFor: '', adminSeq: 0,
     adminForm: blankAdminForm(),
   };
   document.title = 'Set up · attest';
@@ -73,7 +73,7 @@ export async function setupFlow(app) {
       return;
     }
     if (pf.input(s.form, e, s.settings?.bundledOry || null)) {
-      if (t.dataset.oryMode || t.dataset.kind) { s.adminCheckedFor = ''; s.adminStatus = null; s.error = ''; }
+      if (t.dataset.oryMode || t.dataset.kind) { resetAdminStatus(s); s.error = ''; }
       draw(false);
       const sel = t.dataset.kind ? `[data-kind="${t.dataset.kind}"]`
         : t.dataset.oryMode ? `[data-ory-mode="${t.dataset.oryMode}"]`
@@ -89,9 +89,9 @@ export async function setupFlow(app) {
     if (pf.click(s.form, e)) { draw(false); return; }
     if (t.closest('[data-back]')) { s.error = ''; s.step = Math.max(2, s.step - 1); draw(); return; }
     if (t.closest('[data-reconnect]')) { s.reconnect = true; s.form = pf.blank(s.settings.provider, s.settings?.bundledOry || null); draw(false); app.querySelector('input')?.focus(); return; }
-    if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; s.adminCheckedFor = ''; draw(); return; }
+    if (t.closest('[data-next]')) { s.error = ''; s.step += 1; s.reconnect = false; resetAdminStatus(s); draw(); return; }
     if (t.closest('[data-create-admin]')) { await createFirstAdmin(s, draw); return; }
-    if (t.closest('[data-retry-admin-status]')) { s.adminCheckedFor = ''; s.adminStatus = null; draw(false); return; }
+    if (t.closest('[data-retry-admin-status]')) { resetAdminStatus(s); draw(false); return; }
   };
 
   app.onsubmit = async (e) => {
@@ -186,37 +186,66 @@ function providerIsBundled(s) {
     normURL(p.kratosPublicUrl) === normURL(b.kratosPublicUrl));
 }
 
-/** @param {SetupState} s @param {() => void} redraw */
-async function maybeLoadAdminStatus(s, redraw) {
+/** @param {SetupState} s */
+function resetAdminStatus(s) {
+  s.adminSeq += 1;
+  s.adminLoading = false;
+  s.adminCheckedFor = '';
+  s.adminStatusFor = '';
+  s.adminStatus = null;
+}
+
+/** @param {SetupState} s */
+function adminStatusTarget(s) {
   const bundled = isBundledReady(s);
   const kratosURL = bundled
     ? s.settings?.bundledOry?.kratosAdminUrl || ''
     : s.settings?.provider?.kind === 'ory' && s.settings?.provider?.kratosAdminUrl
       ? s.settings.provider.kratosAdminUrl
       : '';
-  if (!kratosURL) return;
+  if (!kratosURL) return null;
   const src = bundled ? 'bundled' : 'provider';
-  const key = `${src}|${kratosURL}`;
-  if (s.adminLoading || s.adminCheckedFor === key) return;
-  s.adminCheckedFor = key;
+  return { bundled, kratosURL, key: `${src}|${kratosURL}` };
+}
+
+/** @param {SetupState} s */
+function matchingAdminStatus(s) {
+  const tgt = adminStatusTarget(s);
+  if (!tgt || s.adminLoading || s.adminStatusFor !== tgt.key) return null;
+  return s.adminStatus;
+}
+
+/** @param {SetupState} s @param {() => void} redraw */
+async function maybeLoadAdminStatus(s, redraw) {
+  const tgt = adminStatusTarget(s);
+  if (!tgt || s.adminLoading || s.adminCheckedFor === tgt.key) return;
+  const seq = ++s.adminSeq;
+  s.adminCheckedFor = tgt.key;
+  s.adminStatusFor = '';
+  s.adminStatus = null;
   s.adminLoading = true;
+  let result;
   try {
-    s.adminStatus = await get(bundled ? '/v1/settings/ory/admin-status?source=bundled' : '/v1/settings/ory/admin-status');
+    result = await get(tgt.bundled ? '/v1/settings/ory/admin-status?source=bundled' : '/v1/settings/ory/admin-status');
   } catch (e) {
-    s.adminStatus = { supported: false, error: plain(e) };
+    result = { supported: false, error: plain(e) };
   }
+  if (seq !== s.adminSeq) return;
+  s.adminStatus = result;
+  s.adminStatusFor = tgt.key;
   s.adminLoading = false;
   redraw();
 }
 
 /** @param {SetupState} s @param {(focus?: boolean) => void} draw */
 async function finishBundled(s, draw) {
-  if (!s.adminStatus?.supported) {
-    s.error = s.adminStatus?.error || 'Still checking administrator status. Please wait a moment and try again.';
+  const st = matchingAdminStatus(s);
+  if (!st?.supported) {
+    s.error = st?.error || 'Built-in administrator status could not be verified yet. Please retry in a moment.';
     return false;
   }
   const af = s.adminForm;
-  const needsAdmin = s.adminStatus.adminCount === 0;
+  const needsAdmin = st.adminCount === 0;
   if (needsAdmin) {
     const email = af.email.trim();
     if (!email || !email.includes('@')) { s.error = 'Enter a valid email address for your administrator account.'; return false; }
@@ -280,8 +309,10 @@ async function createFirstAdmin(s, draw) {
     af.email = '';
     af.firstName = '';
     af.lastName = '';
-    s.adminCheckedFor = '';
     s.adminStatus = await get('/v1/settings/ory/admin-status');
+    const tgt = adminStatusTarget(s);
+    s.adminStatusFor = tgt ? tgt.key : '';
+    s.adminCheckedFor = tgt ? tgt.key : '';
     announce('Administrator account created.');
   } catch (e) {
     af.error = plain(e);
@@ -302,8 +333,7 @@ async function connect(s, draw) {
   try {
     s.settings.provider = await pf.connect(s.form);
     s.reconnect = false;
-    s.adminCheckedFor = '';
-    s.adminStatus = null;
+    resetAdminStatus(s);
     store.set(KEY_CHANGES, JSON.stringify(s.form.changes));
   } catch (e) {
     if (e instanceof ApiError && (e.status === 401 || e.status === 410)) throw e;
@@ -385,7 +415,8 @@ function view(s) {
     let btnLabel = pf.submitLabel(s.form, s.settings.bundledOry || null);
     let disableSubmit = s.form.kind === 'ory' && s.form.oryMode === 'bundled' && !s.settings.bundledOry;
     if (bundledReady) {
-      if (s.adminStatus?.supported && s.adminStatus.adminCount === 0) {
+      const bStatus = matchingAdminStatus(s);
+      if (bStatus?.supported && bStatus.adminCount === 0) {
         const af = s.adminForm;
         const role = s.settings.provider?.roles?.admin || s.form.adminRole;
         extra = html`<div class="wiz mt-12">
@@ -405,11 +436,11 @@ function view(s) {
           </div>
         </div>`;
         btnLabel = s.busy ? 'Finishing…' : 'Create admin & sign in';
-      } else if (s.adminStatus?.supported && s.adminStatus.adminCount >= 1) {
+      } else if (bStatus?.supported && bStatus.adminCount >= 1) {
         extra = html`<p class="consequence ok">Administrator account ready — sign in on the next screen.</p>`;
         btnLabel = s.busy ? 'Finishing…' : 'Finish setup & sign in';
-      } else if (s.adminStatus?.error) {
-        extra = html`<div class="consequence">${problem(s.adminStatus.error)}<div class="acts"><button class="btn" type="button" data-retry-admin-status>Retry check</button></div></div>`;
+      } else if (bStatus) {
+        extra = html`<div class="consequence">${problem(bStatus.error || 'Built-in administrator status is unavailable right now.')}<div class="acts"><button class="btn" type="button" data-retry-admin-status>Retry check</button></div></div>`;
         btnLabel = 'Finish setup & sign in';
         disableSubmit = true;
       } else {
