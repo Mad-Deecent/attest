@@ -349,8 +349,10 @@ func (s *Server) oryAdminStatus(w http.ResponseWriter, r *http.Request, _ Princi
 }
 
 // oryBootstrapAdmin creates the very first administrator identity in Ory Kratos
-// when no identity currently carries the admin role in metadata_public.groups.
-// Fails closed with 409 Conflict once any administrator exists.
+// during first-run setup when no identity currently carries the admin role in
+// metadata_public.groups. Requires admin/setup authorization (never anonymous),
+// fails closed once setup is complete (410) or any administrator exists (409),
+// and serializes concurrent calls under settingsMu (single-replica deployment).
 func (s *Server) oryBootstrapAdmin(w http.ResponseWriter, r *http.Request, _ Principal) {
 	var body struct {
 		Email     string `json:"email"`
@@ -368,6 +370,10 @@ func (s *Server) oryBootstrapAdmin(w http.ResponseWriter, r *http.Request, _ Pri
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	l := s.cur()
+	if l.settings.SetupComplete {
+		fail(w, http.StatusGone, "setup is complete")
+		return
+	}
 	if l.oidc == nil || l.oidc.cfg.KratosAdminURL == "" {
 		fail(w, http.StatusConflict, "no Ory Kratos Admin URL is configured")
 		return

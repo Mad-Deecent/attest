@@ -726,6 +726,23 @@ func TestBundledOryConfigAndBootstrapAdmin(t *testing.T) {
 		return rec
 	}
 
+	// Put server in active first-run setup mode to exercise the real setup-session gate.
+	origLive := srv.cur()
+	setupSt := origLive.settings
+	setupSt.SetupComplete = false
+	setupLive, err := srv.build(setupSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.live.Store(setupLive)
+
+	// Unauthenticated requests are rejected (zero anonymous bootstrap).
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodPost, "/v1/settings/ory/bootstrap-admin", strings.NewReader(`{"email":"x@y.com","password":"very-strong-password"}`)))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthRec.Code)
+	}
+
 	// GET /v1/settings surfaces normalized bundledOry URLs.
 	setRec := do(http.MethodGet, "/v1/settings", "")
 	if setRec.Code != http.StatusOK || !strings.Contains(setRec.Body.String(), `"hydraAdminUrl":"http://127.0.0.1:4445"`) {
@@ -744,10 +761,23 @@ func TestBundledOryConfigAndBootstrapAdmin(t *testing.T) {
 		t.Fatalf("expected 400 for short password, got %d %s", badRec.Code, badRec.Body.String())
 	}
 
-	// First admin creation succeeds (201, Cache-Control: no-store).
-	okRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"ops@example.com","password":"very-strong-password","firstName":"Ops"}`)
-	if okRec.Code != http.StatusCreated || okRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(okRec.Body.String(), `"groups":["attest-admin"]`) {
-		t.Fatalf("unexpected bootstrap-admin response: %d cc=%q %s", okRec.Code, okRec.Header().Get("Cache-Control"), okRec.Body.String())
+	// Concurrent bootstrap calls serialize under settingsMu: exactly one 201 and one 409.
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", fmt.Sprintf(`{"email":"ops%d@example.com","password":"very-strong-password","firstName":"Ops"}`, idx))
+			codes[idx] = r.Code
+			if r.Code == http.StatusCreated && r.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("missing Cache-Control: no-store on 201")
+			}
+		}(i)
+	}
+	wg.Wait()
+	if !((codes[0] == http.StatusCreated && codes[1] == http.StatusConflict) || (codes[1] == http.StatusCreated && codes[0] == http.StatusConflict)) {
+		t.Fatalf("expected one 201 and one 409 from concurrent bootstrap, got %v", codes)
 	}
 
 	// admin-status now reports 1 admin.
@@ -756,11 +786,81 @@ func TestBundledOryConfigAndBootstrapAdmin(t *testing.T) {
 		t.Fatalf("expected adminCount=1, got %d %s", stRec2.Code, stRec2.Body.String())
 	}
 
-	// Second bootstrap attempt fails closed with 409 Conflict.
-	dupRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"other@example.com","password":"another-strong-password"}`)
-	if dupRec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 once admin exists, got %d %s", dupRec.Code, dupRec.Body.String())
+	// Once setup completes, bootstrap-admin returns 410 Gone.
+	curLive := srv.cur()
+	doneSt := curLive.settings
+	doneSt.SetupComplete = true
+	doneLive, err := srv.build(doneSt)
+	if err != nil {
+		t.Fatal(err)
 	}
+	srv.live.Store(doneLive)
+	goneRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"late@example.com","password":"another-strong-password"}`)
+	if goneRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 once setup complete, got %d %s", goneRec.Code, goneRec.Body.String())
+	}
+	srv.live.Store(curLive)
+
+	// Fail-closed discovery: Kratos error returns 502; admin on page 2 returns 409.
+	var pagePosts int
+	var pMu sync.Mutex
+	pagedKratos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			pMu.Lock()
+			pagePosts++
+			pMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "should-not-happen"})
+			return
+		}
+		if r.URL.Query().Get("page") == "2" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "id-page2", "metadata_public": map[string]any{"groups": []string{"attest-admin"}}},
+			})
+			return
+		}
+		w.Header().Set("Link", `</admin/identities?page=2>; rel="next"`)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": "id-page1", "metadata_public": map[string]any{"groups": []string{"resident"}}},
+		})
+	}))
+	defer pagedKratos.Close()
+	pagedSt := curLive.settings
+	pagedOIDC := *pagedSt.OIDC
+	pagedOIDC.KratosAdminURL = pagedKratos.URL
+	pagedSt.OIDC = &pagedOIDC
+	pagedLive, err := srv.build(pagedSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.live.Store(pagedLive)
+	p2Rec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"sneak@example.com","password":"another-strong-password"}`)
+	pMu.Lock()
+	gotPosts := pagePosts
+	pMu.Unlock()
+	if p2Rec.Code != http.StatusConflict || gotPosts != 0 {
+		t.Fatalf("expected 409 with 0 POSTs when admin is on page 2, got %d posts=%d", p2Rec.Code, gotPosts)
+	}
+
+	errKratos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer errKratos.Close()
+	errSt := curLive.settings
+	errOIDC := *errSt.OIDC
+	errOIDC.KratosAdminURL = errKratos.URL
+	errSt.OIDC = &errOIDC
+	errLive, err := srv.build(errSt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.live.Store(errLive)
+	errRec := do(http.MethodPost, "/v1/settings/ory/bootstrap-admin", `{"email":"err@example.com","password":"another-strong-password"}`)
+	if errRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on Kratos error, got %d %s", errRec.Code, errRec.Body.String())
+	}
+	srv.live.Store(curLive)
 
 	// Static provider-form.js preserves CD probe invariants and puts Ory first.
 	jsRec := httptest.NewRecorder()
