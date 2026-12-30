@@ -373,4 +373,86 @@ func TestKeycloakDirectoryRejectsIncompleteTargetsAndPages(t *testing.T) {
 	if _, err := kd2001.Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "exceeded 20 pages") {
 		t.Fatalf("expected incomplete pagination error for 2001 users, got %v", err)
 	}
+
+	// 3. Explicit 2,000-user success control (20 full pages + empty page 21).
+	srv2000 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		case r.URL.Path == "/admin/realms/home/roles":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/groups":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/admin/realms/home/users":
+			first := r.URL.Query().Get("first")
+			if first == "2000" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+				return
+			}
+			var batch []map[string]any
+			for i := 0; i < 100; i++ {
+				batch = append(batch, map[string]any{"id": first + "-" + string(rune('a'+i/26)) + string(rune('a'+i%26)), "email": "u@example.com"})
+			}
+			_ = json.NewEncoder(w).Encode(batch)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv2000.Close()
+
+	kd2000 := KeycloakDirectory{
+		BaseURL: srv2000.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
+		SyncAllGroups: true, Client: srv2000.Client(),
+	}
+	snap2000, err := kd2000.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("expected 2000 users to succeed, got %v", err)
+	}
+	if len(snap2000.Users) != 2000 {
+		t.Fatalf("expected 2000 users, got %d", len(snap2000.Users))
+	}
+}
+
+func TestKeycloakDirectoryMembership404FailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		secondPageOnly bool
+	}{
+		{name: "first-page 404", secondPageOnly: false},
+		{name: "second-page 404", secondPageOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/token"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+				case r.URL.Path == "/admin/realms/home/roles":
+					_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "resident"}})
+				case r.URL.Path == "/admin/realms/home/groups":
+					_ = json.NewEncoder(w).Encode([]map[string]any{})
+				case r.URL.Path == "/admin/realms/home/roles/resident/users":
+					if tc.secondPageOnly && r.URL.Query().Get("first") == "0" {
+						var batch []map[string]any
+						for i := 0; i < 100; i++ {
+							batch = append(batch, map[string]any{"id": "u-" + string(rune('a'+i/26)) + string(rune('a'+i%26))})
+						}
+						_ = json.NewEncoder(w).Encode(batch)
+						return
+					}
+					http.NotFound(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			kd := KeycloakDirectory{
+				BaseURL: srv.URL, Realm: "home", ClientID: "c", ClientSecret: "s",
+				SelectedGroups: []string{"resident"}, Client: srv.Client(),
+			}
+			if _, err := kd.Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "404") {
+				t.Fatalf("expected 404 failure on %s, got %v", tc.name, err)
+			}
+		})
+	}
 }

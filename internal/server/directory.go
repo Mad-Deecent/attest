@@ -1285,10 +1285,18 @@ func (s *Server) revokeDirectoryUserSessions(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	err := kd.RevokeSessions(ctx, id)
-	if err != nil && strings.Contains(err.Error(), "status 404") {
+	if errors.Is(err, provider.ErrNotFound) {
+		// Ory Kratos v26 returns 404 when an existing identity has zero active
+		// sessions. Only accept 404 if both the identity exists and Kratos
+		// independently confirms zero active sessions.
 		if _, gErr := kd.Admin.GetIdentity(ctx, id); gErr == nil {
-			// Ory Kratos v26 returns 404 when an existing identity has zero active sessions.
-			err = nil
+			if hasActive, sErr := kd.Admin.HasActiveSessions(ctx, id); sErr == nil && !hasActive {
+				err = nil
+			} else {
+				err = errors.New("could not confirm session revocation: active sessions remain or session lookup failed")
+			}
+		} else {
+			err = gErr
 		}
 	}
 	if err == nil {

@@ -404,6 +404,7 @@ func TestDirectoryBulkReplacementSafetyDemotionAndStaleSync(t *testing.T) {
 		listStarted    = make(chan struct{}, 4)
 		releaseList    = make(chan struct{})
 		blockNextList  bool
+		activeSessions = map[string]bool{}
 		items          = map[string]map[string]any{}
 	)
 	items["adm-a"] = map[string]any{
@@ -453,6 +454,13 @@ func TestDirectoryBulkReplacementSafetyDemotionAndStaleSync(t *testing.T) {
 				}
 			}
 			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/sessions"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/identities/"), "/sessions")
+			if activeSessions[id] {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "sess-1", "active": true}})
+			} else {
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+			}
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/identities/"):
 			id := strings.TrimPrefix(r.URL.Path, "/admin/identities/")
 			rec, ok := items[id]
@@ -563,10 +571,20 @@ func TestDirectoryBulkReplacementSafetyDemotionAndStaleSync(t *testing.T) {
 	delete(failPutFor, "adm-c")
 	mu.Unlock()
 
-	// 3. Revoke sessions returns 200 OK when Kratos returns 404 for an existing user with no sessions.
+	// 3. Revoke sessions returns 200 OK only when Kratos confirms zero active sessions,
+	// and fails closed (502) when DELETE returns 404 while an active session exists.
 	if r := call(http.MethodPost, "/v1/directory/users/adm-c/revoke-sessions", nil); r.Code != http.StatusOK {
 		t.Fatalf("expected 200 on revoke-sessions with zero active Kratos sessions, got %d %s", r.Code, r.Body.String())
 	}
+	mu.Lock()
+	activeSessions["adm-c"] = true
+	mu.Unlock()
+	if r := call(http.MethodPost, "/v1/directory/users/adm-c/revoke-sessions", nil); r.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 fail-closed when DELETE /sessions 404s but active sessions exist, got %d %s", r.Code, r.Body.String())
+	}
+	mu.Lock()
+	delete(activeSessions, "adm-c")
+	mu.Unlock()
 
 	// 4. Deterministic stale sync vs delete race: blocked snapshot must NOT resurrect deleted user.
 	if _, err := srv.SyncDirectoryOnce(context.Background()); err != nil {
@@ -598,8 +616,9 @@ func TestDirectoryBulkReplacementSafetyDemotionAndStaleSync(t *testing.T) {
 
 func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 	var (
-		mu         sync.Mutex
-		inResident = true
+		mu             sync.Mutex
+		inResident     = true
+		membership404  = false
 	)
 	kc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -614,6 +633,10 @@ func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 		case r.URL.Path == "/admin/realms/home/roles/attest-admin/users":
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
 		case r.URL.Path == "/admin/realms/home/roles/resident/users":
+			if membership404 {
+				http.NotFound(w, r)
+				return
+			}
 			if inResident {
 				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "u-maya", "email": "maya@example.com", "enabled": true}})
 			} else {
@@ -662,6 +685,20 @@ func TestBYOKeycloakRemovalFromLastSelectedGroupClearsRBAC(t *testing.T) {
 	if mayaID == "" || len(srv.rbac.Roles(mayaID)) != 1 || srv.rbac.Roles(mayaID)[0] != "resident" {
 		t.Fatalf("expected u-maya linked with resident role, id=%q roles=%v", mayaID, srv.rbac.Roles(mayaID))
 	}
+
+	// Membership endpoint 404 must abort sync and leave Maya's existing role untouched.
+	mu.Lock()
+	membership404 = true
+	mu.Unlock()
+	if _, err := srv.SyncDirectoryOnce(context.Background()); err == nil {
+		t.Fatalf("expected SyncDirectoryOnce to fail on membership 404")
+	}
+	if got := srv.rbac.Roles(mayaID); len(got) != 1 || got[0] != "resident" {
+		t.Fatalf("expected resident role preserved after membership 404, got %v", got)
+	}
+	mu.Lock()
+	membership404 = false
+	mu.Unlock()
 
 	// Remove Maya from the last selected group; next sync must clear her RBAC roles.
 	mu.Lock()

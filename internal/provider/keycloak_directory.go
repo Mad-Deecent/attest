@@ -231,7 +231,7 @@ func (a *kcAdmin) listRoleUsers(ctx context.Context, roleName string) ([]kcUserR
 			return nil, err
 		}
 		if status == http.StatusNotFound {
-			return nil, nil
+			return nil, fmt.Errorf("keycloak: role %q users returned 404; refusing incomplete sync", roleName)
 		}
 		if page == kcMaxPages {
 			if len(batch) > 0 {
@@ -257,7 +257,7 @@ func (a *kcAdmin) listGroupMembers(ctx context.Context, groupID string) ([]kcUse
 			return nil, err
 		}
 		if status == http.StatusNotFound {
-			return nil, nil
+			return nil, fmt.Errorf("keycloak: group %q members returned 404; refusing incomplete sync", groupID)
 		}
 		if page == kcMaxPages {
 			if len(batch) > 0 {

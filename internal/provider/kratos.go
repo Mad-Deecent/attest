@@ -490,7 +490,45 @@ func (k KratosAdmin) DeleteSessions(ctx context.Context, id string) error {
 	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
 		return nil
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%w: ory kratos admin at %s: delete sessions status 404", ErrNotFound, baseURL.Host)
+	}
 	return fmt.Errorf("ory kratos admin at %s: delete sessions status %d", baseURL.Host, resp.StatusCode)
+}
+
+// HasActiveSessions checks GET /admin/identities/{id}/sessions?active=true&per_page=1
+// to independently verify whether an identity currently holds any active session.
+func (k KratosAdmin) HasActiveSessions(ctx context.Context, id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, inputf("kratos identity id is required")
+	}
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/admin/identities/"+url.PathEscape(id)+"/sessions?active=true&per_page=1", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+	}
+	defer resp.Body.Close()
+	if redirected(resp.StatusCode) {
+		return false, fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return false, ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("ory kratos admin at %s: list sessions status %d", baseURL.Host, resp.StatusCode)
+	}
+	var list []json.RawMessage
+	if err := decodeStrictJSON(resp.Body, maxKratosSmallBody, &list); err != nil || list == nil {
+		return false, fmt.Errorf("ory kratos admin at %s: unexpected sessions reply", baseURL.Host)
+	}
+	return len(list) > 0, nil
 }
 
 // ListIdentities pages through GET /admin/identities?page_size=100, following
