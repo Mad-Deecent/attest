@@ -105,9 +105,9 @@ ory:
     kratosPublicUrl: ""
     # Optional shared cookie domain (e.g. "example.com") for cross-subdomain Kratos sessions.
     cookieDomain: ""
-    # Pod CIDRs permitted to terminate TLS in front of Hydra (X-Forwarded-Proto).
-    trustedCidrs:
-      - 10.0.0.0/8
+    # Explicit pod CIDRs permitted to terminate TLS in front of Hydra (X-Forwarded-Proto).
+    # Leave empty unless you configure TLS termination and set exact ingress pod CIDRs.
+    trustedCidrs: []
     storage:
       # "sqlite" (default, shares persistence PVC) or "postgres" (reads hydraDsn/kratosDsn from existingSecret).
       mode: sqlite

@@ -16,22 +16,25 @@ import (
 )
 
 type fakeOryAuth struct {
-	hydraAdmin   *httptest.Server
-	kratosPub    *httptest.Server
-	kratosAdmin  *httptest.Server
-	mu           sync.Mutex
-	loginSkip    bool
-	loginSubject string
-	whoamiActive bool
-	whoamiCookie string
-	actionOrigin string
-	consentSkip  bool
-	consentScope []string
-	kratosErr    int
-	redirectTo   string
-	lastAccept   map[string]any
-	lastScopes   []string
-	lastReject   string
+	hydraAdmin     *httptest.Server
+	kratosPub      *httptest.Server
+	kratosAdmin    *httptest.Server
+	mu             sync.Mutex
+	loginSkip      bool
+	loginSubject   string
+	whoamiActive   bool
+	whoamiCalls    int
+	whoamiCookie   string
+	actionOrigin   string
+	consentSkip    bool
+	consentScope   []string
+	kratosErr      int
+	redirectTo     string
+	hydraMutations int
+	deletedSessID  string
+	lastAccept     map[string]any
+	lastScopes     []string
+	lastReject     string
 }
 
 func newFakeOryAuth(t *testing.T) *fakeOryAuth {
@@ -56,6 +59,7 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/login/accept", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.hydraMutations++
 		f.lastAccept = nil
 		_ = json.NewDecoder(r.Body).Decode(&f.lastAccept)
 		_ = json.NewEncoder(w).Encode(map[string]string{"redirect_to": f.redirectTo})
@@ -75,6 +79,7 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/consent/accept", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.hydraMutations++
 		var body struct {
 			GrantScope []string       `json:"grant_scope"`
 			Session    map[string]any `json:"session"`
@@ -87,19 +92,26 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/consent/reject", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.hydraMutations++
 		f.lastReject = "consent"
 		_ = json.NewEncoder(w).Encode(map[string]string{"redirect_to": f.redirectTo})
 	})
 	hMux.HandleFunc("GET /admin/oauth2/auth/requests/logout", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"challenge": r.URL.Query().Get("logout_challenge"), "subject": f.loginSubject})
 	})
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/logout/accept", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.hydraMutations++
 		_ = json.NewEncoder(w).Encode(map[string]string{"redirect_to": f.redirectTo})
 	})
 	hMux.HandleFunc("PUT /admin/oauth2/auth/requests/logout/reject", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.hydraMutations++
 		f.lastReject = "logout"
-		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	f.hydraAdmin = httptest.NewServer(hMux)
@@ -109,6 +121,7 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 	kpMux.HandleFunc("GET /sessions/whoami", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.whoamiCalls++
 		f.whoamiCookie = r.Header.Get("Cookie")
 		if !f.whoamiActive {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -132,9 +145,10 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 				"action": origin + "/self-service/login?flow=" + r.URL.Query().Get("id"),
 				"method": "POST",
 				"nodes": []map[string]any{
-					{"type": "input", "attributes": map[string]any{"name": "csrf_token", "type": "hidden", "value": "k-csrf"}},
+					{"type": "input", "attributes": map[string]any{"name": "csrf_token", "type": "hidden", "value": "k-csrf", "disabled": true}},
 					{"type": "input", "attributes": map[string]any{"name": "identifier", "type": "text", "required": true}, "meta": map[string]any{"label": map[string]any{"text": "Email"}}},
 					{"type": "input", "attributes": map[string]any{"name": "password", "type": "password", "required": true}, "meta": map[string]any{"label": map[string]any{"text": "Password"}}},
+					{"type": "input", "attributes": map[string]any{"name": "totp_code", "type": "text", "required": false}, "meta": map[string]any{"label": map[string]any{"text": "Authenticator code"}}},
 					{"type": "input", "attributes": map[string]any{"name": "method", "type": "submit", "value": "password"}, "meta": map[string]any{"label": map[string]any{"text": "Sign in"}}},
 				},
 			},
@@ -162,6 +176,12 @@ func newFakeOryAuth(t *testing.T) *fakeOryAuth {
 			"metadata_public": map[string]any{"groups": []string{"attest-admin", "resident"}},
 		})
 	})
+	kaMux.HandleFunc("DELETE /admin/identities/{id}/sessions", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.deletedSessID = r.PathValue("id")
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	f.kratosAdmin = httptest.NewServer(kaMux)
 	t.Cleanup(f.kratosAdmin.Close)
 	return f
@@ -186,7 +206,6 @@ func newOryAuthServer(t *testing.T, f *fakeOryAuth) (*Server, *http.Client, stri
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	// Point canonical publicUrl at the test server host so cookies and redirects stay local.
 	u, _ := url.Parse(ts.URL)
 	st := srv.cur().settings
 	st.PublicURL = ts.URL
@@ -198,6 +217,40 @@ func newOryAuthServer(t *testing.T, f *fakeOryAuth) (*Server, *http.Client, stri
 	srv.live.Store(l)
 	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return srv, noRedir, ts.URL
+}
+
+func mustCSRFCookie(t *testing.T, resp *http.Response, challenge string) (*http.Cookie, string) {
+	t.Helper()
+	wantName := authCSRFCookieName(challenge)
+	for _, c := range resp.Cookies() {
+		if c.Name == wantName && c.Value != "" {
+			raw, _, ok := strings.Cut(c.Value, ".")
+			if !ok || raw == "" {
+				t.Fatalf("malformed csrf cookie value %q", c.Value)
+			}
+			return c, raw
+		}
+	}
+	t.Fatalf("missing csrf cookie %q", wantName)
+	return nil, ""
+}
+
+func postAuthForm(t *testing.T, client *http.Client, target string, form url.Values, cookies ...*http.Cookie) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
 }
 
 func TestOryAuthUnconfiguredReturns404(t *testing.T) {
@@ -218,22 +271,30 @@ func TestOryAuthLoginFlowAndCookieIsolation(t *testing.T) {
 	f := newFakeOryAuth(t)
 	_, client, base := newOryAuthServer(t, f)
 
-	// 1. Unauthenticated login_challenge redirects to Kratos browser login with return_to.
+	// 1. Unauthenticated login_challenge redirects to Kratos browser login with canonical return_to.
 	resp, err := client.Get(base + "/auth/login?login_challenge=lc-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	loc := resp.Header.Get("Location")
-	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, f.kratosPub.URL+"/self-service/login/browser?return_to=") {
-		t.Fatalf("expected redirect to Kratos browser login, got %d %q", resp.StatusCode, loc)
+	parsed, err := url.Parse(loc)
+	if err != nil || resp.StatusCode != http.StatusFound || parsed.Path != "/self-service/login/browser" {
+		t.Fatalf("expected redirect to Kratos browser login, got %d %q (err=%v)", resp.StatusCode, loc, err)
+	}
+	wantReturn := base + "/auth/login?login_challenge=lc-1"
+	if got := parsed.Query().Get("return_to"); got != wantReturn {
+		t.Fatalf("return_to = %q, want %q", got, wantReturn)
 	}
 
 	// 2. Active Kratos session forwards ONLY ory_*/csrf_token* cookies (never attest_*).
 	f.mu.Lock()
 	f.whoamiActive = true
 	f.mu.Unlock()
-	req, _ := http.NewRequest(http.MethodGet, base+"/auth/login?login_challenge=lc-2", nil)
+	req, err := http.NewRequest(http.MethodGet, base+"/auth/login?login_challenge=lc-2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.AddCookie(&http.Cookie{Name: "ory_kratos_session", Value: "ksess"})
 	req.AddCookie(&http.Cookie{Name: "csrf_token_abc", Value: "kcsrf"})
 	req.AddCookie(&http.Cookie{Name: "attest_console", Value: "SECRET-CONSOLE"})
@@ -253,17 +314,23 @@ func TestOryAuthLoginFlowAndCookieIsolation(t *testing.T) {
 		t.Fatalf("cookie isolation violated: forwarded %q", gotCookie)
 	}
 
-	// 3. login?flow=... renders dark-first form posting directly to Kratos with strict form-action CSP.
+	// 3. login?flow=... renders dark-first form posting directly to Kratos with strict CSP & disabled/autocomplete fidelity.
 	resp, err = client.Get(base + "/auth/login?flow=flow-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	csp := resp.Header.Get("Content-Security-Policy")
+	htmlBody := string(body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(csp, "form-action 'self' "+f.kratosPub.URL) ||
-		!strings.Contains(string(body), f.kratosPub.URL+"/self-service/login?flow=flow-1") {
-		t.Fatalf("login flow render mismatch: status=%d csp=%q body=%s", resp.StatusCode, csp, body)
+		!strings.Contains(htmlBody, f.kratosPub.URL+"/self-service/login?flow=flow-1") ||
+		!strings.Contains(htmlBody, `name="csrf_token" value="k-csrf" disabled`) ||
+		!strings.Contains(htmlBody, `name="totp_code" value="" autocomplete="one-time-code"`) {
+		t.Fatalf("login flow render mismatch: status=%d csp=%q body=%s", resp.StatusCode, csp, htmlBody)
 	}
 
 	// 4. Foreign ui.action origin fails closed (502).
@@ -278,19 +345,25 @@ func TestOryAuthLoginFlowAndCookieIsolation(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 on foreign ui.action origin, got %d", resp.StatusCode)
 	}
+
+	// 5. Skipped login accepts immediately without calling Kratos WhoAmI.
 	f.mu.Lock()
 	f.actionOrigin = ""
+	f.whoamiActive = false
+	f.whoamiCalls = 0
 	f.loginSkip = true
+	f.lastAccept = nil
 	f.mu.Unlock()
-
-	// 5. Skipped login accepts immediately.
 	resp, err = client.Get(base + "/auth/login?login_challenge=lc-skip")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo {
-		t.Fatalf("expected skipped login redirect, got %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	f.mu.Lock()
+	calls, subj := f.whoamiCalls, f.lastAccept["subject"]
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo || calls != 0 || subj != "k-user-1" {
+		t.Fatalf("skipped login mismatch: status=%d whoamiCalls=%d subject=%v", resp.StatusCode, calls, subj)
 	}
 
 	// 6. Invalid redirect_to from Hydra is rejected (502).
@@ -311,82 +384,118 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	f := newFakeOryAuth(t)
 	_, client, base := newOryAuthServer(t, f)
 
-	// 1. GET /auth/consent renders screen and sets CSRF cookie.
-	resp, err := client.Get(base + "/auth/consent?consent_challenge=cc-1")
+	// 1. Open two concurrent consent tabs (cc-1 and cc-2) and confirm independent CSRF cookies.
+	resp1, err := client.Get(base + "/auth/consent?consent_challenge=cc-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "maya@example.com") {
-		t.Fatalf("consent render failed: %d %s", resp.StatusCode, body)
+	body1, err := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if err != nil || resp1.StatusCode != http.StatusOK || !strings.Contains(string(body1), "maya@example.com") {
+		t.Fatalf("consent render failed: %d err=%v %s", resp1.StatusCode, err, body1)
 	}
-	var csrfCookie *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == authCSRFCookie {
-			csrfCookie = c
+	cookie1, rawCSRF1 := mustCSRFCookie(t, resp1, "cc-1")
+
+	resp2, err := client.Get(base + "/auth/consent?consent_challenge=cc-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second consent render failed: %d", resp2.StatusCode)
+	}
+	cookie2, rawCSRF2 := mustCSRFCookie(t, resp2, "cc-2")
+
+	// 2. CSRF negative matrix (absent, cookie-only, form-only, mismatched, cross-challenge) -> 403 and 0 mutations.
+	for _, tc := range []struct {
+		name    string
+		form    url.Values
+		cookies []*http.Cookie
+	}{
+		{"absent", url.Values{"challenge": {"cc-1"}, "action": {"accept"}}, nil},
+		{"cookie_only", url.Values{"challenge": {"cc-1"}, "action": {"accept"}}, []*http.Cookie{cookie1}},
+		{"form_only", url.Values{"csrf": {rawCSRF1}, "challenge": {"cc-1"}, "action": {"accept"}}, nil},
+		{"mismatched", url.Values{"csrf": {"wrong"}, "challenge": {"cc-1"}, "action": {"accept"}}, []*http.Cookie{cookie1}},
+		{"cross_challenge", url.Values{"csrf": {rawCSRF1}, "challenge": {"cc-2"}, "action": {"accept"}}, []*http.Cookie{cookie1, cookie2}},
+	} {
+		resp := postAuthForm(t, client, base+"/auth/consent", tc.form, tc.cookies...)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("consent CSRF %s: got %d, want 403", tc.name, resp.StatusCode)
 		}
 	}
-	if csrfCookie == nil || csrfCookie.Value == "" {
-		t.Fatal("missing attest_auth_csrf cookie")
+	f.mu.Lock()
+	muts := f.hydraMutations
+	f.mu.Unlock()
+	if muts != 0 {
+		t.Fatalf("expected 0 hydra mutations on CSRF failures, got %d", muts)
 	}
 
-	// 2. POST without CSRF fails 403.
-	req, _ := http.NewRequest(http.MethodPost, base+"/auth/consent", strings.NewReader(url.Values{"challenge": {"cc-1"}, "action": {"accept"}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, _ = client.Do(req)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 without CSRF, got %d", resp.StatusCode)
-	}
-
-	// 2b. POST with CSRF token minted for cc-1 but targeting cc-other fails 403.
-	rawCSRF, _, _ := strings.Cut(csrfCookie.Value, ".")
-	wrongCh := url.Values{"csrf": {rawCSRF}, "challenge": {"cc-other"}, "action": {"accept"}}
-	req, _ = http.NewRequest(http.MethodPost, base+"/auth/consent", strings.NewReader(wrongCh.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(csrfCookie)
-	resp, _ = client.Do(req)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 on mismatched challenge binding, got %d", resp.StatusCode)
-	}
-
-	// 3. Valid POST intersects scopes (ignores injected "admin") and emits metadata_public.groups only.
-	form := url.Values{
-		"csrf":        {rawCSRF},
+	// 3. Submit tab 1 with partial consent (openid+profile, email omitted, injected scope ignored).
+	resp := postAuthForm(t, client, base+"/auth/consent", url.Values{
+		"csrf":        {rawCSRF1},
 		"challenge":   {"cc-1"},
 		"action":      {"accept"},
 		"grant_scope": {"profile", "injected-scope"},
-	}
-	req, _ = http.NewRequest(http.MethodPost, base+"/auth/consent", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(csrfCookie)
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
+	}, cookie1, cookie2)
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo {
 		t.Fatalf("consent accept failed: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	f.mu.Lock()
 	scopes := slices.Clone(f.lastScopes)
-	idTok := f.lastAccept["id_token"].(map[string]any)
+	idTok, okID := f.lastAccept["id_token"].(map[string]any)
 	f.mu.Unlock()
-	if !slices.Equal(scopes, []string{"openid", "profile"}) {
-		t.Fatalf("expected intersected scopes [openid profile], got %v", scopes)
+	if !okID || !slices.Equal(scopes, []string{"openid", "profile"}) {
+		t.Fatalf("expected intersected scopes [openid profile], got %v (id_token ok=%v)", scopes, okID)
 	}
-	gotGroups := idTok["groups"].([]any)
-	if len(gotGroups) != 2 || gotGroups[0] != "attest-admin" || gotGroups[1] != "resident" {
-		t.Fatalf("expected metadata_public.groups only, got %v", gotGroups)
+	if _, leakedEmail := idTok["email"]; leakedEmail {
+		t.Fatalf("email claim must be omitted when email scope is not granted: %+v", idTok)
+	}
+	if idTok["name"] != "Maya Lin" {
+		t.Fatalf("expected profile name claim, got %+v", idTok)
+	}
+	gotGroups, okG := idTok["groups"].([]any)
+	if !okG || len(gotGroups) != 2 || gotGroups[0] != "attest-admin" || gotGroups[1] != "resident" {
+		t.Fatalf("expected metadata_public.groups only, got %v", idTok["groups"])
 	}
 
-	// 4. Kratos 500 during consent fails closed (502).
+	// 4. Tab 2 (still live after tab 1 completed!) rejects consent cleanly.
+	resp = postAuthForm(t, client, base+"/auth/consent", url.Values{
+		"csrf":      {rawCSRF2},
+		"challenge": {"cc-2"},
+		"action":    {"reject"},
+	}, cookie2)
 	f.mu.Lock()
+	rej := f.lastReject
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusFound || rej != "consent" {
+		t.Fatalf("expected concurrent tab 2 consent reject, got %d reject=%q", resp.StatusCode, rej)
+	}
+
+	// 5. Skipped consent grants all requested scopes including email.
+	f.mu.Lock()
+	f.consentSkip = true
+	f.mu.Unlock()
+	resp, err = client.Get(base + "/auth/consent?consent_challenge=cc-skip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	f.mu.Lock()
+	skipID, _ := f.lastAccept["id_token"].(map[string]any)
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusFound || skipID["email"] != "maya@example.com" {
+		t.Fatalf("expected skipped consent to include email claim, got %d %+v", resp.StatusCode, skipID)
+	}
+	f.mu.Lock()
+	f.consentSkip = false
 	f.kratosErr = http.StatusInternalServerError
 	f.mu.Unlock()
-	resp, _ = client.Get(base + "/auth/consent?consent_challenge=cc-2")
+
+	// 6. Kratos 500 during consent fails closed (502).
+	resp, err = client.Get(base + "/auth/consent?consent_challenge=cc-err")
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 on kratos 500 during consent, got %d", resp.StatusCode)
@@ -395,26 +504,49 @@ func TestOryAuthConsentAndLogoutCSRFAndClaims(t *testing.T) {
 	f.kratosErr = 0
 	f.mu.Unlock()
 
-	// 5. Logout GET + POST reject.
-	resp, err = client.Get(base + "/auth/logout?logout_challenge=lo-1")
+	// 7. Logout CSRF checks, reject, and accept (verifying Kratos sessions revoked).
+	loResp, err := client.Get(base + "/auth/logout?logout_challenge=lo-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	var loCSRF *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == authCSRFCookie {
-			loCSRF = c
+	loResp.Body.Close()
+	if loResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout render failed: %d", loResp.StatusCode)
+	}
+	loCookie, loRaw := mustCSRFCookie(t, loResp, "lo-1")
+	for _, tc := range []struct {
+		name    string
+		form    url.Values
+		cookies []*http.Cookie
+	}{
+		{"cookie_only", url.Values{"challenge": {"lo-1"}, "action": {"accept"}}, []*http.Cookie{loCookie}},
+		{"form_only", url.Values{"csrf": {loRaw}, "challenge": {"lo-1"}, "action": {"accept"}}, nil},
+		{"mismatched", url.Values{"csrf": {"wrong"}, "challenge": {"lo-1"}, "action": {"accept"}}, []*http.Cookie{loCookie}},
+	} {
+		resp := postAuthForm(t, client, base+"/auth/logout", tc.form, tc.cookies...)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("logout CSRF %s: got %d, want 403", tc.name, resp.StatusCode)
 		}
 	}
-	loRawCSRF, _, _ := strings.Cut(loCSRF.Value, ".")
-	loForm := url.Values{"csrf": {loRawCSRF}, "challenge": {"lo-1"}, "action": {"reject"}}
-	req, _ = http.NewRequest(http.MethodPost, base+"/auth/logout", strings.NewReader(loForm.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(loCSRF)
-	resp, _ = client.Do(req)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusSeeOther || f.lastReject != "logout" {
-		t.Fatalf("expected logout reject 303, got %d reject=%q", resp.StatusCode, f.lastReject)
+	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loRaw}, "challenge": {"lo-1"}, "action": {"reject"}}, loCookie)
+	f.mu.Lock()
+	rej = f.lastReject
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusSeeOther || rej != "logout" {
+		t.Fatalf("expected logout reject 303, got %d reject=%q", resp.StatusCode, rej)
+	}
+
+	loResp2, err := client.Get(base + "/auth/logout?logout_challenge=lo-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loResp2.Body.Close()
+	loCookie2, loRaw2 := mustCSRFCookie(t, loResp2, "lo-2")
+	resp = postAuthForm(t, client, base+"/auth/logout", url.Values{"csrf": {loRaw2}, "challenge": {"lo-2"}, "action": {"accept"}}, loCookie2)
+	f.mu.Lock()
+	delSubj := f.deletedSessID
+	f.mu.Unlock()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != f.redirectTo || delSubj != "k-user-1" {
+		t.Fatalf("expected logout accept + Kratos session revocation, got %d loc=%q delSubj=%q", resp.StatusCode, resp.Header.Get("Location"), delSubj)
 	}
 }

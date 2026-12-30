@@ -68,6 +68,9 @@ func (o Ory) Connect(ctx context.Context, req Request) (Result, error) {
 	var kratosPubURL *url.URL
 	var kratosPubBase string
 	if strings.TrimSpace(req.KratosPublicURL) != "" {
+		if strings.TrimSpace(req.AdminURL) == "" {
+			return Result{}, inputf("adminUrl is required when kratosPublicUrl is set to enable the built-in /auth UI")
+		}
 		kratosPubURL, kratosPubBase, err = parseBaseURL(req.KratosPublicURL, "kratosPublicUrl")
 		if err != nil {
 			return Result{}, err

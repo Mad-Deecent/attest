@@ -25,13 +25,13 @@
     <form method="{{.Method}}" action="{{.Action}}" class="form">
       {{- range .Nodes}}
       {{- if eq .InputTyp "hidden"}}
-      <input type="hidden" name="{{.Name}}" value="{{.Value}}">
+      <input type="hidden" name="{{.Name}}" value="{{.Value}}"{{if .Disabled}} disabled{{end}}>
       {{- else if eq .InputTyp "submit"}}
       <button type="submit" name="{{.Name}}" value="{{.Value}}" class="btn primary"{{if .Disabled}} disabled{{end}}>{{if .Label}}{{.Label}}{{else}}Sign in{{end}}</button>
       {{- else}}
       <label class="field">
         <span>{{if .Label}}{{.Label}}{{else}}{{.Name}}{{end}}</span>
-        <input type="{{if .InputTyp}}{{.InputTyp}}{{else}}text{{end}}" name="{{.Name}}" value="{{.Value}}"{{if .Required}} required{{end}}{{if .Disabled}} disabled{{end}} autocomplete="{{if eq .InputTyp "password"}}current-password{{else}}username{{end}}">
+        <input type="{{if .InputTyp}}{{.InputTyp}}{{else}}text{{end}}" name="{{.Name}}" value="{{.Value}}"{{if .Required}} required{{end}}{{if .Disabled}} disabled{{end}} autocomplete="{{if eq .InputTyp "password"}}current-password{{else if eq .InputTyp "email"}}email{{else if or (eq .Name "totp_code") (eq .Name "lookup_secret")}}one-time-code{{else if eq .Name "identifier"}}username{{else}}off{{end}}">
       </label>
       {{- end}}
       {{- end}}

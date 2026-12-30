@@ -261,7 +261,8 @@ func mapValues[K comparable, V any](m map[K]V) []V {
 
 // providerView is the connection as the API shows it, defaults filled in.
 type providerView struct {
-	Kind string `json:"kind"`
+	Kind          string `json:"kind"`
+	AuthUIEnabled bool   `json:"authUiEnabled,omitempty"`
 	OIDCConfig
 }
 
@@ -276,7 +277,11 @@ func (l *live) providerView() *providerView {
 	if l.oidc == nil {
 		return nil
 	}
-	return &providerView{Kind: l.settings.Provider, OIDCConfig: l.oidc.cfg}
+	return &providerView{
+		Kind:          l.settings.Provider,
+		AuthUIEnabled: l.oidc.cfg.HydraAdminURL != "" && l.oidc.cfg.KratosPublicURL != "",
+		OIDCConfig:    l.oidc.cfg,
+	}
 }
 
 func (s *Server) settingsRoutes(mux *http.ServeMux) {

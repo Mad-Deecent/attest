@@ -35,7 +35,10 @@ export function blank(/** @type {any} */ current) {
       st.kind = 'ory';
       st.url = current.issuer || '';
       st.enrollClient = current.clientId && current.clientId !== 'attest-enroll' ? current.clientId : '';
-      st.hydraAdminUrl = current.hydraAdminUrl || '';
+      if (current.hydraAdminUrl) {
+        st.auth = 'service';
+        st.hydraAdminUrl = current.hydraAdminUrl;
+      }
       st.kratosAdminUrl = current.kratosAdminUrl || '';
       st.kratosPublicUrl = current.kratosPublicUrl || '';
       st.rolesClaim = current.rolesClaim && current.rolesClaim !== 'groups' ? current.rolesClaim : '';
@@ -222,6 +225,7 @@ export function form(st, ctx) {
       <p class="wiz-note">attest calls the Hydra Admin API once to ensure the public PKCE client (${copyChip(enrollClient, 'client')}) exists with your redirect URI and CORS origin. Existing entries are preserved.</p>
       <div class="fields-2">${field('Hydra Admin API URL', 'hydraAdminUrl', st.hydraAdminUrl, { type: 'url', placeholder: 'http://ory-hydra-admin:4445', autocomplete: 'off', spellcheck: 'false', required: '' })}
       ${field('Sign-in client ID', 'enrollClient', st.enrollClient, { placeholder: 'attest-enroll', autocomplete: 'off', spellcheck: 'false' })}</div>
+      ${field('Kratos public URL (optional — built-in /auth UI)', 'kratosPublicUrl', st.kratosPublicUrl, { type: 'url', placeholder: 'https://kratos.example.com', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'When set alongside Hydra Admin API, enables attest’s /auth/login & /auth/consent screens' })}
       ${field('One-time bearer token (optional)', 'oryAdminToken', st.oryAdminToken, { type: 'password', autocomplete: 'off', 'data-hint': 'Only needed if your Hydra Admin API requires Bearer auth; discarded immediately after connecting' })}
     `)}
     ${wizStep(st, 'ory-svc-2', 2, 'Assign admin group in Kratos', html`
@@ -238,8 +242,7 @@ export function form(st, ctx) {
       <li><label><input type="radio" name="idp-auth" data-auth="service" ${st.auth === 'service' ? raw('checked') : ''}>Automated Hydra Admin API<span class="sub">Create or update the public client automatically via Hydra Admin</span></label></li>
     </ul>
     <details class="more"><summary>More options</summary>
-      <div class="fields-2">${field('Kratos public URL (native /auth UI)', 'kratosPublicUrl', st.kratosPublicUrl, { type: 'url', placeholder: 'https://kratos.example.com', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Optional — enables attest’s built-in /auth/login & /auth/consent UI for Ory' })}
-      ${field('Roles claim path', 'rolesClaim', st.rolesClaim, { placeholder: 'groups', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Defaults to groups; falls back to Kratos metadata_public.groups when configured' })}</div>
+      ${field('Roles claim path', 'rolesClaim', st.rolesClaim, { placeholder: 'groups', autocomplete: 'off', spellcheck: 'false', 'data-hint': 'Defaults to groups; falls back to Kratos metadata_public.groups when configured' })}
     </details>
     <div class="wiz">
       <div class="wiz-head">
@@ -398,7 +401,7 @@ export function missing(st) {
   if (st.kind === 'ory') {
     if (!/^https?:\/\/[^/]/.test(st.url.trim())) return 'Enter Ory Hydra’s public URL, starting with https://.';
     if (st.kratosAdminUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosAdminUrl.trim())) return 'Kratos Admin API URL must start with http:// or https://.';
-    if (st.kratosPublicUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosPublicUrl.trim())) return 'Kratos public URL must start with http:// or https://.';
+    if (st.auth === 'service' && st.kratosPublicUrl.trim() && !/^https?:\/\/[^/]/.test(st.kratosPublicUrl.trim())) return 'Kratos public URL must start with http:// or https://.';
     if (st.auth === 'service' && !/^https?:\/\/[^/]/.test(st.hydraAdminUrl.trim())) return 'Enter the Hydra Admin API URL, or switch to Guided OIDC client.';
     return '';
   }
@@ -426,7 +429,7 @@ export async function connect(st) {
         clientId: st.enrollClient.trim() || undefined,
         adminUrl: st.auth === 'service' ? st.hydraAdminUrl.trim().replace(/\/+$/, '') || undefined : undefined,
         kratosAdminUrl: st.kratosAdminUrl.trim().replace(/\/+$/, '') || undefined,
-        kratosPublicUrl: st.kratosPublicUrl.trim().replace(/\/+$/, '') || undefined,
+        kratosPublicUrl: st.auth === 'service' ? st.kratosPublicUrl.trim().replace(/\/+$/, '') || undefined : undefined,
         rolesClaim: st.rolesClaim.trim() || undefined,
         credential: st.auth === 'service' && st.oryAdminToken ? { token: st.oryAdminToken } : {},
       }

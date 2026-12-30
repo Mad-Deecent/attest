@@ -79,15 +79,16 @@ jobs:
           for mode in ("sqlite", "postgres"):
               docs = load(f"/tmp/bundled-{mode}.yaml")
               svc = next(d for d in docs if d["kind"] == "Service")
-              ports = {p["name"]: p["port"] for p in svc["spec"]["ports"]}
-              assert ports == {"http": 8420, "hydra-public": 4444, "kratos-public": 4433}, ports
-              assert 4445 not in ports.values() and 4434 not in ports.values()
+              ports = {p["name"]: (p["port"], p["targetPort"]) for p in svc["spec"]["ports"]}
+              assert ports == {"http": (8420, "http"), "hydra-public": (4444, "hydra-public"), "kratos-public": (4433, "kratos-public")}, ports
+              assert all(v[0] not in (4445, 4434) for v in ports.values())
 
               cm = next(d for d in docs if d["kind"] == "ConfigMap")
               hydra_cfg = yaml.safe_load(cm["data"]["hydra.yaml"])
               kratos_cfg = yaml.safe_load(cm["data"]["kratos.yaml"])
               assert hydra_cfg["serve"]["admin"]["host"] == "127.0.0.1"
               assert kratos_cfg["serve"]["admin"]["host"] == "127.0.0.1"
+              assert "tls" not in hydra_cfg["serve"]
               assert hydra_cfg["urls"]["login"] == "https://attest.example.com/auth/login"
               assert hydra_cfg["urls"]["consent"] == "https://attest.example.com/auth/consent"
               assert kratos_cfg["selfservice"]["methods"]["profile"]["enabled"] is False
@@ -104,10 +105,16 @@ jobs:
                   assert sc["capabilities"]["drop"] == ["ALL"]
                   if c["name"].startswith("ory-"):
                       dsn = next(e for e in c["env"] if e["name"] == "DSN")
+                      mounts = [m for m in c["volumeMounts"] if m["name"] == "data"]
                       if mode == "postgres":
-                          assert "valueFrom" in dsn and "secretKeyRef" in dsn["valueFrom"]
+                          ref = dsn["valueFrom"]["secretKeyRef"]
+                          assert ref["name"] == "ory-bundled-secret"
+                          assert ref["key"] == ("hydraDsn" if "hydra" in c["name"] else "kratosDsn")
+                          assert mounts == [], f"{c['name']} must not mount attest data volume in postgres mode"
                       else:
-                          assert dsn["value"].startswith("sqlite:///var/lib/attest/")
+                          sub = "ory-hydra" if "hydra" in c["name"] else "ory-kratos"
+                          assert dsn["value"].startswith(f"sqlite:///var/lib/{sub}/")
+                          assert len(mounts) == 1 and mounts[0]["subPath"] == sub
               print(f"ory.bundled ({mode}) checks passed")
           PY
 

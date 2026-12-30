@@ -48,8 +48,8 @@ spec:
       {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
       {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
       {{- end }}
-      {{- $hydraSQLite := printf "sqlite://%s/ory-hydra.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
-      {{- $kratosSQLite := printf "sqlite://%s/ory-kratos.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+      {{- $hydraSQLite := "sqlite:///var/lib/ory-hydra/db.sqlite?_fk=true&mode=rwc" }}
+      {{- $kratosSQLite := "sqlite:///var/lib/ory-kratos/db.sqlite?_fk=true&mode=rwc" }}
       initContainers:
         - name: ory-hydra-migrate
           image: {{ $hydraImg | quote }}
@@ -74,8 +74,11 @@ spec:
           resources:
             {{- toYaml .Values.ory.bundled.hydra.resources | nindent 12 }}
           volumeMounts:
+            {{- if eq .Values.ory.bundled.storage.mode "sqlite" }}
             - name: data
-              mountPath: {{ .Values.persistence.mountPath }}
+              mountPath: /var/lib/ory-hydra
+              subPath: ory-hydra
+            {{- end }}
             - name: ory-config
               mountPath: /etc/ory
               readOnly: true
@@ -102,8 +105,11 @@ spec:
           resources:
             {{- toYaml .Values.ory.bundled.kratos.resources | nindent 12 }}
           volumeMounts:
+            {{- if eq .Values.ory.bundled.storage.mode "sqlite" }}
             - name: data
-              mountPath: {{ .Values.persistence.mountPath }}
+              mountPath: /var/lib/ory-kratos
+              subPath: ory-kratos
+            {{- end }}
             - name: ory-config
               mountPath: /etc/ory
               readOnly: true
@@ -169,8 +175,8 @@ spec:
         {{- if hasPrefix "sha256:" .Values.ory.bundled.kratos.image.tag }}
         {{- $kratosImg = printf "%s@%s" .Values.ory.bundled.kratos.image.repository .Values.ory.bundled.kratos.image.tag }}
         {{- end }}
-        {{- $hydraSQLite := printf "sqlite://%s/ory-hydra.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
-        {{- $kratosSQLite := printf "sqlite://%s/ory-kratos.sqlite?_fk=true&mode=rwc" (trimSuffix "/" .Values.persistence.mountPath) }}
+        {{- $hydraSQLite := "sqlite:///var/lib/ory-hydra/db.sqlite?_fk=true&mode=rwc" }}
+        {{- $kratosSQLite := "sqlite:///var/lib/ory-kratos/db.sqlite?_fk=true&mode=rwc" }}
         - name: ory-hydra
           image: {{ $hydraImg | quote }}
           imagePullPolicy: {{ .Values.ory.bundled.hydra.image.pullPolicy }}
@@ -220,8 +226,11 @@ spec:
           resources:
             {{- toYaml .Values.ory.bundled.hydra.resources | nindent 12 }}
           volumeMounts:
+            {{- if eq .Values.ory.bundled.storage.mode "sqlite" }}
             - name: data
-              mountPath: {{ .Values.persistence.mountPath }}
+              mountPath: /var/lib/ory-hydra
+              subPath: ory-hydra
+            {{- end }}
             - name: ory-config
               mountPath: /etc/ory
               readOnly: true
@@ -279,8 +288,11 @@ spec:
           resources:
             {{- toYaml .Values.ory.bundled.kratos.resources | nindent 12 }}
           volumeMounts:
+            {{- if eq .Values.ory.bundled.storage.mode "sqlite" }}
             - name: data
-              mountPath: {{ .Values.persistence.mountPath }}
+              mountPath: /var/lib/ory-kratos
+              subPath: ory-kratos
+            {{- end }}
             - name: ory-config
               mountPath: /etc/ory
               readOnly: true

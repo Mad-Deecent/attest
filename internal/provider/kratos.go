@@ -136,6 +136,34 @@ func (k KratosAdmin) GetIdentity(ctx context.Context, id string) (KratosIdentity
 	return parseKratosIdentity(raw), nil
 }
 
+// DeleteSessions revokes all active Kratos sessions for an identity via
+// DELETE /admin/identities/{id}/sessions. Treats 404 as already signed out.
+func (k KratosAdmin) DeleteSessions(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return inputf("kratos identity id is required")
+	}
+	baseURL, base, client, err := k.httpClient()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/admin/identities/"+url.PathEscape(id)+"/sessions", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ory kratos admin at %s: unreachable", baseURL.Host)
+	}
+	defer resp.Body.Close()
+	if redirected(resp.StatusCode) {
+		return fmt.Errorf("ory kratos admin at %s answered with a redirect (%d), which attest does not follow", baseURL.Host, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return fmt.Errorf("ory kratos admin at %s: delete sessions status %d", baseURL.Host, resp.StatusCode)
+}
+
 // ListIdentities pages through GET /admin/identities?page_size=100, following
 // same-origin Link rel="next" headers up to maxPages (default 20).
 func (k KratosAdmin) ListIdentities(ctx context.Context, maxPages int) ([]KratosIdentity, error) {
