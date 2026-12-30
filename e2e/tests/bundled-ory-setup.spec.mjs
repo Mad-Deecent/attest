@@ -312,9 +312,9 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   const polAfterGroup = await page.evaluate(async () => (await fetch('/v1/settings/policy')).json());
   expect(Object.keys(polAfterGroup.roles || {})).toContain('resident');
 
-  // Switch to Users tab and create Maya Lin with "resident".
-  await page.getByRole('tab', { name: /Users/ }).click();
-  await page.getByRole('button', { name: '+ Add user' }).click();
+  // Switch to People tab and create Maya Lin with "resident".
+  await page.getByRole('tab', { name: /People/ }).click();
+  await page.getByRole('button', { name: '+ Add login account' }).click();
   const addDlg = page.getByRole('dialog', { name: 'Add user' });
   await addDlg.locator('input[name="email"]').fill('maya@example.com');
   await addDlg.locator('input[name="firstName"]').fill('Maya');
@@ -361,6 +361,23 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   await delDlg.getByRole('button', { name: 'Confirm delete' }).click();
   await expect(delDlg).toBeHidden();
   await expect(page.locator('[data-sel-user]', { hasText: 'Maya Lin' })).toHaveCount(0);
+
+  // Create a passwordless local person (no email, no password) with a new local group.
+  await page.getByRole('button', { name: '+ Add person' }).click();
+  const profDlg = page.getByRole('dialog', { name: 'Add person (no login required)' });
+  await profDlg.locator('input[name="displayName"]').fill('Maria');
+  await profDlg.locator('input[name="relationship"]').fill('Housekeeper');
+  await profDlg.locator('input[name="newGroup"]').fill('housekeeper');
+  await profDlg.getByRole('button', { name: 'Create person' }).click();
+  await expect(profDlg).toBeHidden();
+  await expect(page.locator('.detail h2', { hasText: 'Maria' })).toBeVisible();
+  await expect(page.locator('.detail', { hasText: 'housekeeper' })).toBeVisible();
+
+  // Delete the local profile and check the Unrecognized triage tab renders cleanly.
+  await page.locator('.detail').getByRole('button', { name: 'Delete person' }).click();
+  await expect(page.locator('[data-sel-user]', { hasText: 'Maria' })).toHaveCount(0);
+  await page.getByRole('tab', { name: /Unrecognized/ }).click();
+  await expect(page.getByText(/No unrecognized people detected right now/i)).toBeVisible();
 
   expect(cspViolations, `CSP violations detected in Identities flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
   expect(pageErrors, `Page errors detected in Identities flow: ${pageErrors.join(' | ')}`).toEqual([]);

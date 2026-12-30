@@ -10,9 +10,11 @@ import { page, loading, loadFailed, mark, problem, announce, narrow, keepFocus }
 import { href } from '../lib/router.js';
 
 /**
- * @typedef {{ id: string, identityId?: string, email?: string, username?: string, firstName?: string, lastName?: string,
+ * @typedef {{ id: string, identityId?: string, status?: string, localProfile?: boolean, email?: string, phone?: string,
+ *   relationship?: string, notes?: string, username?: string, firstName?: string, lastName?: string,
  *   displayName: string, groups: string[], disabled?: boolean, enrolled: boolean, voiceEnrolledAt?: string,
- *   createdAt?: string, issuer?: string, delegationCount: number, aliasCount: number }} DirUser
+ *   faceEnrolledAt?: string, firstSeenAt?: string, lastSeenAt?: string, lastZone?: string, sightingCount?: number,
+ *   snapshotRef?: string, snapshotCount?: number, createdAt?: string, issuer?: string, delegationCount: number, aliasCount: number }} DirUser
  * @typedef {{ name: string, kind: 'system'|'realm_role'|'group'|'custom', description?: string, memberCount: number,
  *   permissions: string[], permissionCount: number, selected: boolean, ignored: boolean, isNew: boolean, isSystem: boolean, isCustom: boolean }} DirGroup
  * @typedef {{ keycloakBaseUrl?: string, keycloakRealm?: string, keycloakAdminRealm?: string, clientId?: string,
@@ -50,7 +52,10 @@ const st = {
   syncing: false,
   /** @type {HTMLElement|null} */ main: null,
   /** @type {string|null} */ sel: null,
+  /** @type {string|null} */ selUnk: null,
   /** @type {string|null} */ selGroup: null,
+  /** @type {Record<string, any[]>} */ galleryCache: {},
+  /** @type {string} */ galleryLoading: '',
   pushed: false,
   pollTimer: /** @type {any} */ (null),
   /** @type {string|null} */ groupEditUser: null,
@@ -75,10 +80,12 @@ export const identities = {
     st.main = main;
     main.dataset.shown = 'identities';
     st.pushed = !!route.id;
-    if (route.id && st.tab === 'groups') st.selGroup = route.id;
-    else if (route.id) st.sel = route.id;
     if (route.query?.get('tab') === 'groups') st.tab = 'groups';
-    else if (route.query?.get('tab') === 'users') st.tab = 'users';
+    else if (route.query?.get('tab') === 'unrecognized') st.tab = 'unrecognized';
+    else if (route.query?.get('tab') === 'users' || route.query?.get('tab') === 'people') st.tab = 'users';
+    if (route.id && st.tab === 'groups') st.selGroup = route.id;
+    else if (route.id && st.tab === 'unrecognized') st.selUnk = route.id;
+    else if (route.id) st.sel = route.id;
     startPolling();
     if (fresh || !st.dir) load();
     else draw();
@@ -87,7 +94,11 @@ export const identities = {
       scrollTo(0, 0);
     }
   },
-  items: () => (st.dir?.users || []).map((u) => ({ label: userName(u), href: href('identities', u.id), group: 'Identities' })),
+  items: () => (st.dir?.users || []).map((u) => ({ label: userName(u), href: href('identities', u.id), group: u.status === 'unrecognized' ? 'Unrecognized' : 'Identities' })),
+  attention: () => {
+    const n = (st.dir?.users || []).filter((u) => u.status === 'unrecognized').length;
+    return n ? `${n} unrecognized` : '';
+  },
 };
 
 function startPolling() {
@@ -154,22 +165,27 @@ function view() {
   if (!st.dir) return page({ title: 'Identities', lede, master: loading(), detail: '', pushed: false, back });
 
   const dir = st.dir;
-  const users = dir.users || [];
+  const allUsers = dir.users || [];
+  const people = allUsers.filter((u) => u.status !== 'unrecognized');
+  const unknowns = allUsers.filter((u) => u.status === 'unrecognized')
+    .sort((a, b) => Date.parse(b.lastSeenAt || b.createdAt || '') - Date.parse(a.lastSeenAt || a.createdAt || ''));
   const groups = dir.groups || [];
   const tabs = html`<div class="subtabs" role="tablist">
-    <button type="button" class="subtab" role="tab" data-tab="users" aria-selected="${st.tab === 'users'}">Users <span class="mono small dim">${users.length}</span></button>
+    <button type="button" class="subtab" role="tab" data-tab="users" aria-selected="${st.tab === 'users'}">People <span class="mono small dim">${people.length}</span></button>
+    <button type="button" class="subtab" role="tab" data-tab="unrecognized" aria-selected="${st.tab === 'unrecognized'}">Unrecognized ${unknowns.length ? html`<span class="pill warn">${unknowns.length}</span>` : html`<span class="mono small dim">0</span>`}</button>
     <button type="button" class="subtab" role="tab" data-tab="groups" aria-selected="${st.tab === 'groups'}">Groups &amp; Roles <span class="mono small dim">${groups.length}</span></button>
   </div>`;
 
-  const action = dir.writable
-    ? (st.tab === 'groups'
-      ? html`<button type="button" class="btn primary" data-open-create-group>+ Create group</button>`
-      : html`<button type="button" class="btn primary" data-open-add-user>+ Add user</button>`)
-    : (dir.source === 'keycloak' && !dir.configured
-      ? html`<button type="button" class="btn primary" data-open-dir-connect>Connect read-only directory</button>`
-      : (dir.configured
-        ? html`<button type="button" class="btn" data-dir-sync ${st.syncing ? raw('aria-busy="true" disabled') : ''}>${st.syncing ? 'Syncing…' : 'Sync now'}</button>`
-        : ''));
+  const action = st.tab === 'groups'
+    ? html`<button type="button" class="btn primary" data-open-create-group>${dir.writable ? '+ Create group' : '+ Create local group'}</button>`
+    : st.tab === 'unrecognized'
+      ? html`<button type="button" class="btn" data-dir-refresh>Refresh</button>`
+      : html`<span class="chip-list">
+          <button type="button" class="btn ${dir.writable ? '' : 'primary'}" data-open-add-profile>+ Add person</button>
+          ${dir.writable ? html`<button type="button" class="btn primary" data-open-add-user>+ Add login account</button>` : (dir.source === 'keycloak' && !dir.configured
+            ? html`<button type="button" class="btn" data-open-dir-connect>Connect directory</button>`
+            : (dir.configured ? html`<button type="button" class="btn" data-dir-sync ${st.syncing ? raw('aria-busy="true" disabled') : ''}>${st.syncing ? 'Syncing…' : 'Sync now'}</button>` : ''))}
+        </span>`;
 
   const extra = html`${tabs}${dirStatusBanner(dir)}`;
 
@@ -180,12 +196,21 @@ function view() {
     master = groupsMaster(dir, groups);
     detail = g ? groupDetail(dir, g) : html`<p class="empty-detail">${groups.length ? 'Select a group or role to inspect members and permissions.' : ''}</p>`;
     pushed = st.pushed && !!g;
+  } else if (st.tab === 'unrecognized') {
+    if (!st.selUnk && !narrow() && unknowns.length) st.selUnk = unknowns[0].identityId || unknowns[0].id;
+    const u = unknowns.find((x) => (x.identityId || x.id) === st.selUnk) || null;
+    if (u && u.identityId && st.galleryCache[u.identityId] === undefined && st.galleryLoading !== u.identityId) {
+      loadGallery(u.identityId);
+    }
+    master = unknownsMaster(unknowns);
+    detail = u ? unknownDetail(dir, u, people) : html`<p class="empty-detail">${unknowns.length ? 'Select an unrecognized sighting to identify, promote, or remove.' : 'All caught up — no unrecognized people waiting for triage.'}</p>`;
+    pushed = st.pushed && !!u;
   } else {
-    if (!st.sel && !narrow() && users.length) st.sel = users[0].id;
-    const u = users.find((x) => x.id === st.sel || x.identityId === st.sel) || null;
+    if (!st.sel && !narrow() && people.length) st.sel = people[0].id;
+    const u = people.find((x) => x.id === st.sel || x.identityId === st.sel) || null;
     if (u && st.sel !== u.id) st.sel = u.id;
-    master = usersMaster(dir, users);
-    detail = u ? userDetail(dir, u) : html`<p class="empty-detail">${users.length ? 'Select someone to manage their roles, profile, and agent grants.' : ''}</p>`;
+    master = usersMaster(dir, people);
+    detail = u ? userDetail(dir, u) : html`<p class="empty-detail">${people.length ? 'Select someone to manage their roles, profile, and agent grants.' : ''}</p>`;
     pushed = st.pushed && !!u;
   }
 
@@ -252,18 +277,28 @@ function usersMaster(dir, users) {
 
   const row = (/** @type {DirUser} */ u) => {
     const n = liveDelegations(u.identityId).length;
+    const bioBadges = [
+      u.voiceEnrolledAt ? 'Voice' : '',
+      u.faceEnrolledAt ? 'Face' : '',
+    ].filter(Boolean);
     const statusMarkup = u.disabled
       ? html`<span class="pill warn">Disabled</span>`
-      : u.voiceEnrolledAt
-        ? html`<span class="mod">${voiceSvg}Voice enrolled</span>`
-        : u.identityId
-          ? html`<span class="mod off">${noVoiceSvg}Linked</span>`
-          : html`<span class="small dim">Not enrolled</span>`;
+      : bioBadges.length
+        ? html`<span class="mod">${voiceSvg}${bioBadges.join(' + ')}</span>`
+        : u.localProfile
+          ? html`<span class="pill">Local profile</span>`
+          : u.identityId
+            ? html`<span class="mod off">${noVoiceSvg}Linked</span>`
+            : html`<span class="small dim">Not enrolled</span>`;
     const groupsMarkup = u.groups?.length
       ? html`<span class="chip-list">${u.groups.slice(0, 3).map((g) => html`<span class="pill ${g === dir.adminRole ? 'ok' : ''}">${g}</span>`)}${u.groups.length > 3 ? html`<span class="small dim">+${u.groups.length - 3}</span>` : ''}</span>`
       : html`<span class="dim small">No group</span>`;
+    const subLine = u.relationship || (u.email && u.email !== userName(u) ? u.email : '') || (u.localProfile ? 'No login required' : '');
     return html`<a class="row r-id" href="${href('identities', u.id)}" data-sel-user="${u.id}" ${st.sel === u.id ? raw('aria-current="true"') : ''}>
-      <span class="ellipsis"><span class="name block-sub">${userName(u)}</span>${u.email && u.email !== userName(u) ? html`<span class="small dim block-sub">${u.email}</span>` : ''}</span>
+      <span class="person-cell">
+        ${u.snapshotRef && u.identityId ? html`<img class="avatar-sm" src="/v1/identities/${encodeURIComponent(u.identityId)}/snapshot?ref=${encodeURIComponent(u.snapshotRef)}" alt="${userName(u)}" loading="lazy">` : ''}
+        <span class="ellipsis"><span class="name block-sub">${userName(u)}</span>${subLine ? html`<span class="small dim block-sub">${subLine}</span>` : ''}</span>
+      </span>
       <span class="hide-sm">${groupsMarkup}</span>
       <span>${statusMarkup}</span>
       <span class="sub end small hide-sm">${n ? `${count(n, 'grant', 'grants')}` : html`<span class="dim">None</span>`}</span>
@@ -303,7 +338,8 @@ function userDetail(dir, u) {
     st.draftUserGroups = new Set(u.groups || []);
   }
   const allGroups = dir.groups || [];
-  const dirtyGroups = dir.writable && (
+  const canEditGroups = dir.writable || !!u.localProfile;
+  const dirtyGroups = canEditGroups && (
     st.draftUserGroups.size !== (u.groups || []).length ||
     (u.groups || []).some((g) => !st.draftUserGroups.has(g))
   );
@@ -312,22 +348,28 @@ function userDetail(dir, u) {
   const policyAgents = Object.keys(st.policy?.agents || {}).sort();
 
   return html`<div class="dh">
-      <div>
-        <div class="kicker">User${u.disabled ? ' · Disabled' : ''}</div>
-        <h2>${userName(u)}</h2>
-        ${u.email ? html`<div class="small dim">${u.email}</div>` : ''}
+      <div class="dh-id">
+        ${u.snapshotRef && u.identityId ? html`<img class="avatar-lg" src="/v1/identities/${encodeURIComponent(u.identityId)}/snapshot?ref=${encodeURIComponent(u.snapshotRef)}" alt="${userName(u)}">` : ''}
+        <div>
+          <div class="kicker">${u.localProfile ? 'Local profile (no login required)' : 'User'}${u.disabled ? ' · Disabled' : ''}</div>
+          <h2>${userName(u)}</h2>
+          ${u.relationship ? html`<div class="small">${u.relationship}</div>` : ''}
+          ${u.email ? html`<div class="small dim">${u.email}</div>` : ''}
+          ${u.phone ? html`<div class="small dim">${u.phone}</div>` : ''}
+        </div>
       </div>
       <div class="chip-list">
-        ${u.disabled ? html`<span class="pill warn">Disabled</span>` : u.voiceEnrolledAt ? html`<span class="oc">${mark('ok')}Voice enrolled</span>` : u.identityId ? html`<span class="oc">${mark('skip')}Linked</span>` : html`<span class="pill">Not enrolled</span>`}
-        <button type="button" class="btn sm" data-copy-enroll="${enrollUrl}">Copy /enroll link</button>
+        ${u.disabled ? html`<span class="pill warn">Disabled</span>` : (u.voiceEnrolledAt || u.faceEnrolledAt) ? html`<span class="oc">${mark('ok')}${[u.faceEnrolledAt ? 'Face' : '', u.voiceEnrolledAt ? 'Voice' : ''].filter(Boolean).join(' + ')} enrolled</span>` : u.localProfile ? html`<span class="pill">Passwordless</span>` : u.identityId ? html`<span class="oc">${mark('skip')}Linked</span>` : html`<span class="pill">Not enrolled</span>`}
+        ${!u.localProfile ? html`<button type="button" class="btn sm" data-copy-enroll="${enrollUrl}">Copy /enroll link</button>` : ''}
       </div>
     </div>
+    ${u.notes ? html`<p class="small dim mt-8">${u.notes}</p>` : ''}
 
     <div class="sec first">
       <h3>Groups &amp; roles</h3>
-      ${dir.writable ? html`
+      ${canEditGroups ? html`
         <div class="chip-list">
-          ${allGroups.map((g) => {
+          ${allGroups.filter((g) => g.name !== 'unknown' || st.draftUserGroups.has('unknown')).map((g) => {
             const on = st.draftUserGroups.has(g.name);
             return html`<label class="role-opt${on ? ' on' : ''}">
               <input type="checkbox" data-ug-check="${g.name}" ${on ? raw('checked') : ''}>
@@ -337,7 +379,7 @@ function userDetail(dir, u) {
           })}
         </div>
         <div class="acts mt-8">
-          <button type="button" class="btn sm primary" data-save-user-groups="${u.id}" ${dirtyGroups ? '' : raw('disabled')}>Save groups</button>
+          <button type="button" class="btn sm primary" data-save-groups="${u.localProfile ? u.identityId : u.id}" data-save-local="${u.localProfile ? '1' : '0'}" ${dirtyGroups ? '' : raw('disabled')}>Save groups</button>
           ${dirtyGroups ? html`<button type="button" class="btn quiet sm" data-reset-user-groups>Reset</button>` : ''}
         </div>
       ` : html`
@@ -346,17 +388,19 @@ function userDetail(dir, u) {
       `}
     </div>
 
-    ${dir.writable ? html`
-      <div class="sec">
-        <h3>Account actions</h3>
-        <div class="acts">
-          <button type="button" class="btn sm" data-open-edit-user="${u.id}">Edit profile</button>
+    <div class="sec">
+      <h3>${u.localProfile ? 'Profile actions' : 'Account actions'}</h3>
+      <div class="acts">
+        ${u.identityId ? html`<button type="button" class="btn sm" data-open-edit-profile="${u.identityId}">Edit profile details</button>` : ''}
+        ${dir.writable && !u.localProfile ? html`
+          <button type="button" class="btn sm" data-open-edit-user="${u.id}">Edit account</button>
           <button type="button" class="btn sm" data-open-reset-pw="${u.id}">Reset password</button>
           <button type="button" class="btn sm" data-revoke-sessions="${u.id}">Revoke sessions</button>
           <button type="button" class="btn sm txt-no" data-open-del-user="${u.id}">Delete user</button>
-        </div>
+        ` : ''}
+        ${u.localProfile && u.identityId ? html`<button type="button" class="btn sm txt-no" data-del-ident="${u.identityId}">Delete person</button>` : ''}
       </div>
-    ` : ''}
+    </div>
 
     <div class="sec">
       <h3>External source aliases (glue)</h3>
@@ -399,6 +443,121 @@ function userDetail(dir, u) {
       ${u.issuer ? html`<dt>Account issuer</dt><dd><code>${u.issuer}</code></dd>` : ''}
       ${u.createdAt ? html`<dt>Since</dt><dd>${day(u.createdAt)}</dd>` : ''}
     </dl></details>`;
+}
+
+/** @param {DirUser[]} unknowns */
+function unknownsMaster(unknowns) {
+  if (!unknowns.length) {
+    return html`<p class="note lead">No unrecognized people detected right now. New faces spotted by your cameras appear here automatically and persist until you promote, merge, or delete them.</p>`;
+  }
+  const row = (/** @type {DirUser} */ u) => {
+    const uid = u.identityId || u.id;
+    const active = st.selUnk === uid;
+    return html`<a class="row r-id row-warn" href="${href('identities', uid)}?tab=unrecognized" data-sel-unk="${uid}" ${active ? raw('aria-current="true"') : ''}>
+      <span class="person-cell">
+        ${u.snapshotRef ? html`<img class="avatar-sm" src="/v1/identities/${encodeURIComponent(uid)}/snapshot?ref=${encodeURIComponent(u.snapshotRef)}" alt="${userName(u)}" loading="lazy">` : ''}
+        <span class="ellipsis"><span class="name name-wrap">${mark('warn')}${userName(u)}</span><span class="small dim block-sub">${u.lastZone || 'unknown zone'} · ${u.lastSeenAt ? clock(u.lastSeenAt) : '—'}</span></span>
+      </span>
+      <span class="hide-sm"><span class="pill warn">unknown</span></span>
+      <span class="small mono">${count(u.sightingCount || 1, 'sighting', 'sightings')}</span>
+      <span class="sub end small hide-sm">${u.snapshotCount ? count(u.snapshotCount, 'crop', 'crops') : '—'}</span>
+    </a>`;
+  };
+  return html`
+    <p class="note lead">Every unique unrecognized person stays here durably in the deny-by-default <code>unknown</code> group — no automatic expiry. Identify them once and attest recognizes them from then on.</p>
+    <div class="colhead r-id" aria-hidden="true"><span>Person</span><span class="hide-sm">Default group</span><span>Sightings</span><span class="end hide-sm">Saved views</span></div>
+    ${unknowns.map(row)}`;
+}
+
+/** @param {Directory} dir @param {DirUser} u @param {DirUser[]} people */
+function unknownDetail(dir, u, people) {
+  const uid = u.identityId || u.id;
+  const refs = st.galleryCache[uid] || [];
+  const mergeTargets = people.filter((p) => p.identityId && p.identityId !== uid);
+  const selectableGroups = (dir.groups || []).filter((g) => g.name !== 'unknown' && !g.isSystem);
+  return html`
+    <div class="dh">
+      <div class="dh-id">
+        ${u.snapshotRef ? html`<img class="avatar-lg" src="/v1/identities/${encodeURIComponent(uid)}/snapshot?ref=${encodeURIComponent(u.snapshotRef)}" alt="${userName(u)}">` : ''}
+        <div>
+          <div class="kicker">Unrecognized · Durable until triaged</div>
+          <h2>${userName(u)}</h2>
+          <div class="small dim">${count(u.sightingCount || 1, 'sighting', 'sightings')} · last seen ${u.lastZone ? `in ${u.lastZone}` : ''} ${u.lastSeenAt ? `at ${clock(u.lastSeenAt)}` : ''}</div>
+        </div>
+      </div>
+      <span class="pill warn">${mark('warn')}unknown group (deny-by-default)</span>
+    </div>
+
+    <div class="sec first">
+      <h3>Reference views (${refs.length || u.snapshotCount || 0})</h3>
+      ${refs.length ? html`<div class="crop-gallery">${refs.map((r) => html`<div class="crop-tile">
+        <img src="/v1/identities/${encodeURIComponent(uid)}/snapshot?ref=${encodeURIComponent(r.refId)}" alt="Sighting in ${r.zone || 'camera'}">
+        <span title="${r.zone || ''}">${r.zone || 'sighting'} · ${Math.round(r.facePx || 0)}px</span>
+      </div>`)}</div>` : html`<p class="small dim">${st.galleryLoading === uid ? 'Loading saved views…' : 'No saved reference crops yet.'}</p>`}
+    </div>
+
+    <div class="sec">
+      <h3>Who is this?</h3>
+      <div class="triage-grid">
+        ${mergeTargets.length ? html`<form class="triage-card" id="unk-merge-form" data-unk-id="${uid}">
+          <h4>That’s an existing person</h4>
+          <p class="small dim">Combines this person’s sightings and face references into an existing profile, flips live Presence immediately, and removes <code>${userName(u)}</code>.</p>
+          <div class="inline-row mt-8">
+            <select name="targetId" class="inline-sel" required>
+              ${mergeTargets.map((p) => html`<option value="${p.identityId}">${userName(p)}${p.relationship ? ` (${p.relationship})` : ''}</option>`)}
+            </select>
+            <button type="submit" class="btn primary sm">Merge into person</button>
+          </div>
+        </form>` : ''}
+
+        <form class="triage-card" id="unk-promote-form" data-unk-id="${uid}">
+          <h4>Promote to new person (no password required)</h4>
+          <div class="fields-2 mt-8">
+            <label class="field">Name<input name="displayName" placeholder="e.g. Maria" required></label>
+            <label class="field">Relationship (optional)<input name="relationship" placeholder="Housekeeper, Contractor, Guest…"></label>
+          </div>
+          <div class="fields-2">
+            <label class="field">Email (optional)<input name="email" type="email" placeholder="Optional"></label>
+            <label class="field">Phone (optional)<input name="phone" placeholder="Optional"></label>
+          </div>
+          <label class="field">Notes (optional)<input name="notes" placeholder="e.g. Tuesdays and Thursdays"></label>
+          <div class="small dim mt-8">Assign groups (replaces <code>unknown</code>)</div>
+          <div class="chip-list mt-8">
+            ${selectableGroups.map((g) => html`<label class="role-opt"><input type="checkbox" name="group" value="${g.name}"><span class="mono small">${g.name}</span></label>`)}
+          </div>
+          <div class="inline-row mt-8">
+            <input name="newGroup" class="mono-in" placeholder="+ Add new group (e.g. housekeeper)">
+            <button type="submit" class="btn primary sm">Promote person</button>
+          </div>
+        </form>
+
+        <div class="triage-card">
+          <h4>Remove / Forget</h4>
+          <p class="small dim">Deletes this unrecognized identity, its face embedding, and all stored reference crops.</p>
+          <button type="button" class="btn sm txt-no mt-8" data-del-ident="${uid}">Delete ${userName(u)}</button>
+        </div>
+      </div>
+    </div>
+
+    <details class="more"><summary>Show the details</summary><dl class="kv">
+      <dt>attest ID</dt><dd><code>${uid}</code></dd>
+      ${u.firstSeenAt ? html`<dt>First seen</dt><dd>${day(u.firstSeenAt)} · ${clock(u.firstSeenAt)}</dd>` : ''}
+      ${u.lastSeenAt ? html`<dt>Last seen</dt><dd>${day(u.lastSeenAt)} · ${clock(u.lastSeenAt)}</dd>` : ''}
+      <dt>Sightings</dt><dd>${u.sightingCount || 1}</dd>
+    </dl></details>`;
+}
+
+/** @param {string} id */
+async function loadGallery(id) {
+  st.galleryLoading = id;
+  try {
+    const res = await get(`/v1/identities/${encodeURIComponent(id)}/snapshots`);
+    st.galleryCache[id] = res?.refs || [];
+  } catch {
+    st.galleryCache[id] = [];
+  }
+  st.galleryLoading = '';
+  draw();
 }
 
 /** @param {Directory} dir @param {DirGroup[]} groups */
@@ -522,6 +681,76 @@ function wire(main) {
     st.actionMsg = '';
     draw();
   }));
+  main.querySelectorAll('[data-sel-unk]').forEach((a) => a.addEventListener('click', (e) => {
+    if (narrow()) return;
+    e.preventDefault();
+    st.selUnk = a.getAttribute('data-sel-unk');
+    st.actionErr = '';
+    st.actionMsg = '';
+    draw();
+  }));
+
+  main.querySelectorAll('[data-open-add-profile]').forEach((b) => b.addEventListener('click', () => openAddProfile()));
+  main.querySelectorAll('[data-open-edit-profile]').forEach((b) => b.addEventListener('click', () => openEditProfile(b.getAttribute('data-open-edit-profile') || '')));
+  main.querySelectorAll('[data-del-ident]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.getAttribute('data-del-ident') || '';
+    st.actionErr = ''; st.actionMsg = '';
+    try {
+      await del(`/v1/identities/${encodeURIComponent(id)}`);
+      delete st.galleryCache[id];
+      st.dir = await get('/v1/directory');
+      if (st.selUnk === id) st.selUnk = null;
+      if (st.sel === id) st.sel = null;
+      st.actionMsg = 'Deleted identity and its stored crops.';
+      announce(st.actionMsg);
+    } catch (err) { st.actionErr = plain(err); }
+    draw();
+  }));
+  const mergeForm = /** @type {HTMLFormElement|null} */ (main.querySelector('#unk-merge-form'));
+  if (mergeForm) mergeForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uid = mergeForm.getAttribute('data-unk-id') || '';
+    const fd = new FormData(mergeForm);
+    const targetId = String(fd.get('targetId') || '').trim();
+    st.actionErr = ''; st.actionMsg = '';
+    try {
+      const merged = await post(`/v1/identities/${encodeURIComponent(uid)}/merge`, { targetId });
+      delete st.galleryCache[uid];
+      delete st.galleryCache[targetId];
+      st.dir = await get('/v1/directory');
+      st.selUnk = null;
+      st.actionMsg = `Merged into ${merged.displayName}.`;
+      announce(st.actionMsg);
+    } catch (err) { st.actionErr = plain(err); }
+    draw();
+  });
+  const promoteForm = /** @type {HTMLFormElement|null} */ (main.querySelector('#unk-promote-form'));
+  if (promoteForm) promoteForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uid = promoteForm.getAttribute('data-unk-id') || '';
+    const fd = new FormData(promoteForm);
+    const groups = fd.getAll('group').map(String);
+    const extraGroup = String(fd.get('newGroup') || '').trim();
+    if (extraGroup) groups.push(extraGroup);
+    st.actionErr = ''; st.actionMsg = '';
+    try {
+      const promoted = await post(`/v1/identities/${encodeURIComponent(uid)}/promote`, {
+        displayName: String(fd.get('displayName') || '').trim(),
+        relationship: String(fd.get('relationship') || '').trim(),
+        email: String(fd.get('email') || '').trim(),
+        phone: String(fd.get('phone') || '').trim(),
+        notes: String(fd.get('notes') || '').trim(),
+        groups,
+      });
+      st.dir = await get('/v1/directory');
+      st.selUnk = null;
+      st.tab = 'users';
+      st.sel = promoted.id;
+      st.actionMsg = `Promoted ${promoted.displayName}.`;
+      announce(st.actionMsg);
+    } catch (err) { st.actionErr = plain(err); }
+    draw();
+  });
 
   main.querySelectorAll('[data-copy-enroll]').forEach((b) => b.addEventListener('click', async () => {
     const val = b.getAttribute('data-copy-enroll') || '';
@@ -537,14 +766,22 @@ function wire(main) {
     draw();
   }));
   main.querySelector('[data-reset-user-groups]')?.addEventListener('click', () => { st.groupEditUser = null; draw(); });
-  main.querySelector('[data-save-user-groups]')?.addEventListener('click', async (e) => {
-    const id = /** @type {Element} */ (e.currentTarget).getAttribute('data-save-user-groups') || '';
+  main.querySelector('[data-save-groups]')?.addEventListener('click', async (e) => {
+    const btn = /** @type {Element} */ (e.currentTarget);
+    const id = btn.getAttribute('data-save-groups') || '';
+    const isLocal = btn.getAttribute('data-save-local') === '1';
     st.actionErr = ''; st.actionMsg = '';
     try {
-      const res = await putJSON(`/v1/directory/users/${encodeURIComponent(id)}/groups`, { groups: [...st.draftUserGroups] });
-      st.dir = res.directory;
+      if (isLocal) {
+        await putJSON(`/v1/identities/${encodeURIComponent(id)}/profile`, { groups: [...st.draftUserGroups] });
+        st.dir = await get('/v1/directory');
+        st.actionMsg = 'Updated local profile groups.';
+      } else {
+        const res = await putJSON(`/v1/directory/users/${encodeURIComponent(id)}/groups`, { groups: [...st.draftUserGroups] });
+        st.dir = res.directory;
+        st.actionMsg = 'Updated user groups.';
+      }
       st.groupEditUser = null;
-      st.actionMsg = 'Updated user groups.';
       announce(st.actionMsg);
     } catch (err) { st.actionErr = plain(err); }
     draw();
@@ -875,6 +1112,126 @@ function renderDelUser() {
   });
 }
 
+function openAddProfile() {
+  st.modal = { type: 'add-profile', busy: false, error: '', data: { displayName: '', relationship: '', email: '', phone: '', notes: '', groups: new Set(), newGroup: '' } };
+  renderAddProfile();
+}
+
+function renderAddProfile() {
+  const d = st.modal.data;
+  const groups = (st.dir?.groups || []).filter((g) => g.name !== 'unknown' && !g.isSystem);
+  const el = showModal('Add person (no login required)', false, html`<form id="m-add-profile" novalidate>
+    <p class="consequence plain">Creates a local profile without a password or email. Assign them to groups so attest can recognize and scope permissions for them.</p>
+    <div class="fields-2 mt-8">
+      <label class="field">Name<input name="displayName" value="${d.displayName}" placeholder="Maria" required></label>
+      <label class="field">Relationship (optional)<input name="relationship" value="${d.relationship}" placeholder="Housekeeper, Family, Guest"></label>
+    </div>
+    <div class="fields-2">
+      <label class="field">Email (optional)<input name="email" type="email" value="${d.email}" placeholder="Optional"></label>
+      <label class="field">Phone (optional)<input name="phone" value="${d.phone}" placeholder="Optional"></label>
+    </div>
+    <label class="field">Notes (optional)<input name="notes" value="${d.notes}" placeholder="Optional notes"></label>
+    <div class="small dim mt-8">Groups</div>
+    <div class="chip-list mt-8">${groups.map((g) => html`<label class="role-opt${d.groups.has(g.name) ? ' on' : ''}">
+      <input type="checkbox" name="group" value="${g.name}" ${d.groups.has(g.name) ? raw('checked') : ''}>
+      <span class="mono small">${g.name}</span>
+    </label>`)}</div>
+    <label class="field mt-8">Create new group (optional)<input class="mono-in" name="newGroup" value="${d.newGroup}" placeholder="e.g. housekeeper"></label>
+    ${st.modal.error ? problem(st.modal.error) : ''}
+    <div class="wiz-foot">
+      <button type="button" class="btn" data-m-close>Cancel</button>
+      <button type="submit" class="btn primary" ${st.modal.busy ? raw('aria-busy="true" disabled') : ''}>${st.modal.busy ? 'Creating…' : 'Create person'}</button>
+    </div>
+  </form>`);
+  const form = /** @type {HTMLFormElement} */ (el.querySelector('#m-add-profile'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    d.displayName = String(fd.get('displayName') || '').trim();
+    d.relationship = String(fd.get('relationship') || '').trim();
+    d.email = String(fd.get('email') || '').trim();
+    d.phone = String(fd.get('phone') || '').trim();
+    d.notes = String(fd.get('notes') || '').trim();
+    d.newGroup = String(fd.get('newGroup') || '').trim();
+    d.groups = new Set(fd.getAll('group').map(String));
+    const listGroups = [...d.groups];
+    if (d.newGroup) listGroups.push(d.newGroup);
+    st.modal.busy = true; st.modal.error = ''; renderAddProfile();
+    try {
+      const created = await post('/v1/identities/profiles', {
+        displayName: d.displayName, relationship: d.relationship, email: d.email, phone: d.phone, notes: d.notes, groups: listGroups,
+      });
+      st.dir = await get('/v1/directory');
+      st.tab = 'users';
+      st.sel = created.id;
+      st.actionMsg = `Created ${created.displayName}.`;
+      closeModal();
+      announce(st.actionMsg);
+      draw();
+    } catch (err) {
+      st.modal.busy = false;
+      st.modal.error = plain(err);
+      renderAddProfile();
+    }
+  });
+}
+
+/** @param {string} identId */
+function openEditProfile(identId) {
+  const u = (st.dir?.users || []).find((x) => x.identityId === identId);
+  if (!u) return;
+  st.modal = {
+    type: 'edit-profile', busy: false, error: '',
+    data: { identityId: identId, displayName: u.displayName || '', relationship: u.relationship || '', email: u.email || '', phone: u.phone || '', notes: u.notes || '' },
+  };
+  renderEditProfile();
+}
+
+function renderEditProfile() {
+  const d = st.modal.data;
+  const el = showModal('Edit profile details', false, html`<form id="m-edit-profile" novalidate>
+    <div class="fields-2">
+      <label class="field">Name<input name="displayName" value="${d.displayName}" required></label>
+      <label class="field">Relationship<input name="relationship" value="${d.relationship}" placeholder="Family, Housekeeper, Guest…"></label>
+    </div>
+    <div class="fields-2">
+      <label class="field">Email<input name="email" type="email" value="${d.email}"></label>
+      <label class="field">Phone<input name="phone" value="${d.phone}"></label>
+    </div>
+    <label class="field">Notes<input name="notes" value="${d.notes}"></label>
+    ${st.modal.error ? problem(st.modal.error) : ''}
+    <div class="wiz-foot">
+      <button type="button" class="btn" data-m-close>Cancel</button>
+      <button type="submit" class="btn primary" ${st.modal.busy ? raw('aria-busy="true" disabled') : ''}>${st.modal.busy ? 'Saving…' : 'Save profile'}</button>
+    </div>
+  </form>`);
+  const form = /** @type {HTMLFormElement} */ (el.querySelector('#m-edit-profile'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    d.displayName = String(fd.get('displayName') || '').trim();
+    d.relationship = String(fd.get('relationship') || '').trim();
+    d.email = String(fd.get('email') || '').trim();
+    d.phone = String(fd.get('phone') || '').trim();
+    d.notes = String(fd.get('notes') || '').trim();
+    st.modal.busy = true; st.modal.error = ''; renderEditProfile();
+    try {
+      await putJSON(`/v1/identities/${encodeURIComponent(d.identityId)}/profile`, {
+        displayName: d.displayName, relationship: d.relationship, email: d.email, phone: d.phone, notes: d.notes,
+      });
+      st.dir = await get('/v1/directory');
+      st.actionMsg = `Updated profile for ${d.displayName}.`;
+      closeModal();
+      announce(st.actionMsg);
+      draw();
+    } catch (err) {
+      st.modal.busy = false;
+      st.modal.error = plain(err);
+      renderEditProfile();
+    }
+  });
+}
+
 function openCreateGroup() {
   st.modal = { type: 'create-group', busy: false, error: '', data: { name: '', memberIds: new Set() } };
   renderCreateGroup();
@@ -883,9 +1240,9 @@ function openCreateGroup() {
 function renderCreateGroup() {
   const d = st.modal.data;
   const users = st.dir?.users || [];
-  const el = showModal('Create group', false, html`<form id="m-create-group" novalidate>
+  const el = showModal(st.dir?.writable ? 'Create group' : 'Create local group', false, html`<form id="m-create-group" novalidate>
     <label class="field">Group / role name<input class="mono-in" name="name" value="${d.name}" placeholder="resident" required><span class="hint">Appears immediately in Policy so you can bind room and device permissions.</span></label>
-    ${users.length ? html`<div class="small dim mt-8">Initial members (optional)</div>
+    ${st.dir?.writable && users.length ? html`<div class="small dim mt-8">Initial members (optional)</div>
     <div class="chip-list mt-8">${users.map((u) => html`<label class="role-opt${d.memberIds.has(u.id) ? ' on' : ''}">
       <input type="checkbox" name="member" value="${u.id}" ${d.memberIds.has(u.id) ? raw('checked') : ''}>
       <span class="small">${userName(u)}</span>
@@ -904,12 +1261,20 @@ function renderCreateGroup() {
     d.memberIds = new Set(fd.getAll('member').map(String));
     st.modal.busy = true; st.modal.error = ''; renderCreateGroup();
     try {
-      const res = await post('/v1/directory/groups', { name: d.name, memberIds: [...d.memberIds] });
-      st.dir = res.directory;
+      let createdName = d.name;
+      if (st.dir?.writable) {
+        const res = await post('/v1/directory/groups', { name: d.name, memberIds: [...d.memberIds] });
+        st.dir = res.directory;
+        createdName = res.name;
+      } else {
+        const res = await post('/v1/identities/local-groups', { name: d.name });
+        st.dir = await get('/v1/directory');
+        createdName = res.name;
+      }
       st.tab = 'groups';
-      st.selGroup = res.name;
+      st.selGroup = createdName;
       st.memberEditGroup = null;
-      st.actionMsg = `Created group ${res.name}.`;
+      st.actionMsg = `Created group ${createdName}.`;
       closeModal();
       announce(st.actionMsg);
       draw();

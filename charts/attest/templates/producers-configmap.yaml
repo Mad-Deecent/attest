@@ -65,6 +65,16 @@ data:
       "minScore": 0.6,
       "minEnrollScore": 0.7,
       "minEnrollFacePx": 64,
+      "clusterUnknowns": true,
+      "clusterMatchThreshold": 0.4,
+      "minClusterFacePx": 48,
+      "minClusterScore": 0.65,
+      "maxRefsPerIdentity": 8,
+      "refDedupeCosine": 0.92,
+      "refCooldownSeconds": 300,
+      "storage": {
+        "backend": "local"
+      },
       "listen": "0.0.0.0:{{ .Values.producers.face.bundled.port }}",
       "syncCameras": true,
       "syncIntervalSeconds": 30,

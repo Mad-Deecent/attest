@@ -17,7 +17,12 @@ type presenceView struct {
 	Subject          perception.SubjectRef        `json:"subject"`
 	State            perception.State             `json:"state"`
 	Leading          *string                      `json:"leading"`
+	IdentityID       string                       `json:"identityId,omitempty"`
+	IdentityStatus   string                       `json:"identityStatus,omitempty"`
 	DisplayName      string                       `json:"displayName,omitempty"`
+	SightingCount    int                          `json:"sightingCount,omitempty"`
+	SnapshotRef      string                       `json:"snapshotRef,omitempty"`
+	LastSeenAt       *time.Time                   `json:"lastSeenAt,omitempty"`
 	Confidence       float64                      `json:"confidence"`
 	Unknown          float64                      `json:"unknown"`
 	Modalities       []string                     `json:"modalities"`
@@ -50,8 +55,21 @@ func (s *Server) listPresence(w http.ResponseWriter, _ *http.Request, _ Principa
 			ExpiresAt:        b.ExpiresAt,
 		}
 		if b.Leading != nil {
-			if ident, ok := s.registry.Get(*b.Leading); ok && ident.DisplayName != "" {
-				v.DisplayName = ident.DisplayName
+			v.IdentityID = *b.Leading
+			if ident, ok := s.registry.Get(*b.Leading); ok {
+				if ident.DisplayName != "" {
+					v.DisplayName = ident.DisplayName
+				} else {
+					v.DisplayName = *b.Leading
+				}
+				if ident.IsUnrecognized() {
+					v.IdentityStatus = "unrecognized"
+				} else {
+					v.IdentityStatus = "known"
+				}
+				v.SightingCount = ident.SightingCount
+				v.SnapshotRef = ident.SnapshotRef
+				v.LastSeenAt = ident.LastSeenAt
 			} else {
 				v.DisplayName = *b.Leading
 			}
@@ -66,6 +84,13 @@ func (s *Server) listPresence(w http.ResponseWriter, _ *http.Request, _ Principa
 			}
 		}
 		switch {
+		case v.IdentityStatus == "unrecognized":
+			v.LowConfidence = true
+			if v.SightingCount > 1 {
+				v.Diagnostic = fmt.Sprintf("unrecognized person · seen %d×", v.SightingCount)
+			} else {
+				v.Diagnostic = "unrecognized person · awaiting triage"
+			}
 		case b.State == perception.Ambiguous:
 			v.LowConfidence = true
 			if len(b.Candidates) > 1 {

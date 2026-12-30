@@ -125,3 +125,21 @@ _Avoid_: Tag, bucket
 **Event Stream**:
 A supervised, reconnect-backed live event feed from an **Integration** behind the optional `StreamWatcher` capability (such as UniFi Protect's WebSocket `/subscribe/events` or Frigate MQTT). Events obey **Shadow Mode** and **Modality Anchor** invariants identically to webhooks.
 _Avoid_: Live tail, polling job
+
+### Unrecognized identities & triage
+
+**Unrecognized Identity**:
+A durable, non-expiring **Identity** (`status: "unrecognized"`, e.g. `Unknown #1`) automatically minted for a unique unrecognized person detected by a **Producer** and assigned to the built-in deny-by-default `unknown` group. It persists indefinitely until promoted to a **Local Profile**, merged into an existing **Identity**, or explicitly deleted.
+_Avoid_: Temporary guest, expiring cluster, anonymous session
+
+**Local Profile**:
+A passwordless, email-optional **Identity** (`provider: null`, `status: "known"`) carrying optional contact, relationship, and notes metadata plus local policy groups, so visitors, staff, and family members never have to complete `/enroll` or create an identity-provider account.
+_Avoid_: Shadow account, guest login
+
+**Reference Crop**:
+A padded head-and-shoulders JPEG snapshot (stored outside `attest.json` behind the producer's **BlobStore** seam) deduplicated in embedding space and by quality/time window, proxied read-only over pod loopback to authenticated admins for visual triage.
+_Avoid_: Raw camera archive, biometric upload
+
+**BlobStore**:
+A narrow producer storage seam (`put`, `get`, `delete`, `delete_prefix`) holding **Reference Crops** independently of `attest.json` — backed by local disk by default, with an S3/MinIO-compatible adapter slot behind the same interface.
+_Avoid_: Image database, media cache

@@ -546,6 +546,21 @@ table.raw tr:last-child td { border-bottom: 0; }
 .grp-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
 .dev-row.grp-pick { grid-template-columns: minmax(0, 1fr) auto; }
 
+/* ---------- Unrecognized triage & face avatars ---------- */
+.person-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.avatar-sm { width: 34px; height: 34px; border-radius: 6px; object-fit: cover; background: var(--sunk); border: 1px solid var(--rule-2); flex: none; }
+.avatar-lg { width: 96px; height: 96px; border-radius: 8px; object-fit: cover; background: var(--sunk); border: 1px solid var(--rule-2); flex: none; }
+.dh-id { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.crop-gallery { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.crop-tile { display: grid; gap: 3px; width: 92px; }
+.crop-tile img { width: 92px; height: 92px; border-radius: 6px; object-fit: cover; border: 1px solid var(--rule-2); background: var(--sunk); }
+.crop-tile span { font: 400 10.5px var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.triage-grid { display: grid; gap: 12px; }
+.triage-card { border: 1px solid var(--rule-2); border-radius: 7px; padding: 12px 14px; background: var(--sunk); }
+.triage-card h4 { margin: 0 0 6px; font-size: 13px; }
+.inline-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.inline-row select, .inline-row input { flex: 1; min-width: 150px; }
+
 @media (max-width: 960px) {
   .rule-grid { grid-template-columns: minmax(0,1fr); gap: 12px; }
   .band-cards { grid-template-columns: repeat(2, minmax(0,1fr)); }

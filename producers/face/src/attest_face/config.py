@@ -41,6 +41,14 @@ class Config:
     sync_interval_seconds: float = 30.0
     cors_origin: str = ""
     max_enroll_body_bytes: int = 10 * 1024 * 1024
+    cluster_unknowns: bool = True
+    cluster_match_threshold: float = 0.40
+    min_cluster_face_px: float = 48.0
+    min_cluster_score: float = 0.65
+    max_refs_per_identity: int = 8
+    ref_dedupe_cosine: float = 0.92
+    ref_cooldown_seconds: float = 300.0
+    storage: dict[str, Any] = field(default_factory=lambda: {"backend": "local"})
 
     @staticmethod
     def load(path: str | Path | None) -> "Config":
@@ -96,6 +104,14 @@ class Config:
             sync_interval_seconds=float(d.get("syncIntervalSeconds", base.sync_interval_seconds)),
             cors_origin=str(enroll.get("corsOrigin", "")),
             max_enroll_body_bytes=int(enroll.get("maxBodyBytes", base.max_enroll_body_bytes)),
+            cluster_unknowns=bool(d.get("clusterUnknowns", base.cluster_unknowns)),
+            cluster_match_threshold=float(d.get("clusterMatchThreshold", base.cluster_match_threshold)),
+            min_cluster_face_px=float(d.get("minClusterFacePx", base.min_cluster_face_px)),
+            min_cluster_score=float(d.get("minClusterScore", base.min_cluster_score)),
+            max_refs_per_identity=int(d.get("maxRefsPerIdentity", base.max_refs_per_identity)),
+            ref_dedupe_cosine=float(d.get("refDedupeCosine", base.ref_dedupe_cosine)),
+            ref_cooldown_seconds=float(d.get("refCooldownSeconds", base.ref_cooldown_seconds)),
+            storage=dict(d.get("storage") or {"backend": "local"}),
         )
 
     def load_calibration(self) -> calibration.Calibration:

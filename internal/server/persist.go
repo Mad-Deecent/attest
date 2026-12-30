@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/mad-deecent/attest/internal/decision"
 	"github.com/mad-deecent/attest/internal/identity"
@@ -21,6 +23,7 @@ type snapshot struct {
 	Assignments    map[string][]string   `json:"assignments"`
 	Delegations    []decision.Delegation `json:"delegations"`
 	NextDelegation int                   `json:"nextDelegation"`
+	NextUnknown    int                   `json:"nextUnknown,omitempty"`
 	// Settings is absent in files written before settings moved here.
 	Settings *Settings `json:"settings,omitempty"`
 }
@@ -69,6 +72,20 @@ func (s *Server) restore(snap snapshot) {
 	s.registry.Restore(snap.Identities)
 	s.rbac.Restore(snap.Assignments)
 	s.delegations.Restore(snap.Delegations, snap.NextDelegation)
+	next := snap.NextUnknown
+	for _, ident := range snap.Identities {
+		if after, ok := strings.CutPrefix(ident.DisplayName, "Unknown #"); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(after)); err == nil && n >= next {
+				next = n + 1
+			}
+		}
+	}
+	if next < 1 {
+		next = 1
+	}
+	s.unknownMu.Lock()
+	s.nextUnknown = next
+	s.unknownMu.Unlock()
 }
 
 // save writes the current state.
@@ -89,11 +106,15 @@ func (s *Server) writeLocked(settings Settings, assignments map[string][]string)
 		return nil
 	}
 	delegations, next := s.delegations.Snapshot()
+	s.unknownMu.Lock()
+	nextUnknown := s.nextUnknown
+	s.unknownMu.Unlock()
 	raw, err := json.MarshalIndent(snapshot{
 		Identities:     s.registry.List(),
 		Assignments:    assignments,
 		Delegations:    delegations,
 		NextDelegation: next,
+		NextUnknown:    nextUnknown,
 		Settings:       &settings,
 	}, "", "  ")
 	if err != nil {
