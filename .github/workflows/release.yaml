@@ -77,6 +77,38 @@ jobs:
           echo "VOICE_IMAGE_DIGEST=${{ steps.build.outputs.digest }}"
           echo "VOICE_IMAGE_REF=${{ steps.tags.outputs.repo }}@${{ steps.build.outputs.digest }}"
 
+  face-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute face image tags
+        id: tags
+        run: |
+          SHORT_SHA="${GITHUB_SHA::12}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "repo=ghcr.io/${OWNER}/attest-face" >> "$GITHUB_OUTPUT"
+          echo "short=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: producers/face
+          push: true
+          tags: |
+            ${{ steps.tags.outputs.repo }}:${{ steps.tags.outputs.short }}
+            ${{ steps.tags.outputs.repo }}:main
+          provenance: mode=max
+          sbom: true
+      - name: Print face image digest
+        run: |
+          echo "FACE_IMAGE_DIGEST=${{ steps.build.outputs.digest }}"
+          echo "FACE_IMAGE_REF=${{ steps.tags.outputs.repo }}@${{ steps.build.outputs.digest }}"
+
   chart:
     needs: image
     runs-on: ubuntu-latest

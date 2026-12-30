@@ -1,0 +1,15 @@
+{
+  "id": "demo-sface-v1",
+  "a": 14.0,
+  "b": -5.5,
+  "bound": 8.0,
+  "model": "face_recognition_sface_2021dec",
+  "shrink": {
+    "minFacePx": 24,
+    "fullFacePx": 80,
+    "negativeFloor": 0.5
+  },
+  "provenance": {
+    "note": "Demo prior for SFace cosine similarity (OpenCV Zoo default cosine threshold ~0.363). Refit on labeled crops from your own cameras before relying on high-assurance gates."
+  }
+}
