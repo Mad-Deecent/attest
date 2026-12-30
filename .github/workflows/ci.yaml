@@ -118,6 +118,33 @@ jobs:
               print(f"ory.bundled ({mode}) checks passed")
           PY
 
+  playwright-uat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Install Playwright and Chromium
+        run: |
+          npm --prefix e2e ci
+          npx --prefix e2e playwright install --with-deps chromium
+      - name: Run Bundled Ory real-browser UAT
+        run: ./e2e/run-bundled-ory-uat.sh
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-uat-results
+          path: e2e/test-results/
+          if-no-files-found: ignore
+
   docker-build-check:
     runs-on: ubuntu-latest
     steps:

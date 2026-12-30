@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,11 +71,15 @@ func authStaticHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrigin string, v authView) {
-	formAction := "'self'"
-	if formActionOrigin != "" {
-		formAction += " " + formActionOrigin
+func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrigins []string, v authView) {
+	parts := []string{"'self'"}
+	for _, raw := range formActionOrigins {
+		origin := originOfURL(raw)
+		if origin != "" && !slices.Contains(parts, origin) {
+			parts = append(parts, origin)
+		}
 	}
+	formAction := strings.Join(parts, " ")
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -90,7 +95,7 @@ func (s *Server) writeAuthPage(w http.ResponseWriter, status int, formActionOrig
 }
 
 func (s *Server) renderAuthError(w http.ResponseWriter, status int, msg string) {
-	s.writeAuthPage(w, status, "", authView{
+	s.writeAuthPage(w, status, nil, authView{
 		Screen: "error",
 		Title:  "Authentication error · attest",
 		Error:  msg,
@@ -140,11 +145,93 @@ func setAuthCookie(w http.ResponseWriter, l *live, name, value string, sameSite 
 }
 
 func originOfURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || strings.ContainsAny(u.Host, "* \t\r\n;,") {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" || strings.Contains(hostname, "*") {
+		return ""
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+	}
+	if strings.Contains(hostname, ":") {
+		hostname = "[" + hostname + "]"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if port != "" {
+		return scheme + "://" + hostname + ":" + port
+	}
+	return scheme + "://" + hostname
+}
+
+func consentRedirectURI(rawURL string, registered []string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	vals := u.Query()["redirect_uri"]
+	if len(vals) != 1 || vals[0] == "" {
+		return ""
+	}
+	got := vals[0]
+	if len(registered) > 0 && !slices.Contains(registered, got) {
+		return ""
+	}
+	return got
+}
+
+func hasPromptConsent(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	for _, rawPrompt := range u.Query()["prompt"] {
+		if slices.Contains(strings.Fields(rawPrompt), "consent") {
+			return true
+		}
+	}
+	return false
+}
+
+var firstPartyScopes = []string{"openid", "profile", "email"}
+
+func (l *live) isFirstPartyConsent(req provider.HydraConsentRequest) bool {
+	if hasPromptConsent(req.RequestURL) {
+		return false
+	}
+	if l.oidc == nil || l.oidc.cfg.ClientID == "" || l.public == nil {
+		return false
+	}
+	if req.Client.ClientID != l.oidc.cfg.ClientID {
+		return false
+	}
+	if owner, _ := req.Client.Metadata["managed_by"].(string); owner != "attest" {
+		return false
+	}
+	wantRedirect := l.public.String() + "/enroll/callback"
+	if len(req.Client.RedirectURIs) > 0 {
+		for _, uri := range req.Client.RedirectURIs {
+			if uri != wantRedirect {
+				return false
+			}
+		}
+	}
+	for _, sc := range req.RequestedScope {
+		if !slices.Contains(firstPartyScopes, sc) {
+			return false
+		}
+	}
+	if len(req.RequestedAccessTokenAudience) > 0 {
+		return false
+	}
+	return true
 }
 
 func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +303,7 @@ func (s *Server) oryLogin(w http.ResponseWriter, r *http.Request) {
 			s.renderAuthError(w, http.StatusBadGateway, "Unable to load the sign-in form right now.")
 			return
 		}
-		s.writeAuthPage(w, http.StatusOK, originOfURL(l.oidc.cfg.KratosPublicURL), authView{
+		s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.KratosPublicURL, l.oidc.cfg.Issuer}, authView{
 			Screen:   "login",
 			Title:    "Sign in · attest",
 			Method:   flow.Method,
@@ -290,10 +377,21 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthError(w, http.StatusBadGateway, "Unable to verify identity permissions right now.")
 		return
 	}
-	if req.Skip {
+	firstParty := l.isFirstPartyConsent(req)
+	// Hydra v26.2.0 computes req.Skip from scopes only, not audiences; require
+	// interactive consent whenever a non-empty audience is requested.
+	skipAllowed := req.Skip && len(req.RequestedAccessTokenAudience) == 0 && !hasPromptConsent(req.RequestURL)
+	if skipAllowed || firstParty {
+		grantScopes := req.RequestedScope
+		var grantAud []string
+		if firstParty {
+			grantScopes = slices.DeleteFunc(slices.Clone(req.RequestedScope), func(sc string) bool {
+				return !slices.Contains(firstPartyScopes, sc)
+			})
+		}
 		redir, err := hydra.AcceptConsentRequest(ctx, challenge, provider.HydraConsentAccept{
-			GrantScope:               req.RequestedScope,
-			GrantAccessTokenAudience: req.RequestedAccessTokenAudience,
+			GrantScope:               grantScopes,
+			GrantAccessTokenAudience: grantAud,
 			Remember:                 true,
 			RememberFor:              3600,
 			Session:                  sessClaims,
@@ -311,7 +409,7 @@ func (s *Server) oryConsentGet(w http.ResponseWriter, r *http.Request) {
 		clientLabel = req.Client.ClientID
 	}
 	csrf := mintAuthCSRF(w, l, challenge)
-	s.writeAuthPage(w, http.StatusOK, "", authView{
+	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer, consentRedirectURI(req.RequestURL, req.Client.RedirectURIs)}, authView{
 		Screen:      "consent",
 		Title:       "Authorize · attest",
 		ClientLabel: clientLabel,
@@ -451,7 +549,7 @@ func (s *Server) oryLogoutGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	csrf := mintAuthCSRF(w, l, challenge)
-	s.writeAuthPage(w, http.StatusOK, "", authView{
+	s.writeAuthPage(w, http.StatusOK, []string{l.oidc.cfg.Issuer}, authView{
 		Screen:    "logout",
 		Title:     "Sign out · attest",
 		CSRF:      csrf,

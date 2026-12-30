@@ -27,6 +27,7 @@ type HydraConsentRequest struct {
 	Challenge                    string         `json:"challenge"`
 	Skip                         bool           `json:"skip"`
 	Subject                      string         `json:"subject"`
+	RequestURL                   string         `json:"request_url"`
 	RequestedScope               []string       `json:"requested_scope"`
 	RequestedAccessTokenAudience []string       `json:"requested_access_token_audience"`
 	Client                       HydraClientRef `json:"client"`
@@ -41,8 +42,10 @@ type HydraLogoutRequest struct {
 
 // HydraClientRef describes the OAuth2 client initiating a flow.
 type HydraClientRef struct {
-	ClientID   string `json:"client_id"`
-	ClientName string `json:"client_name"`
+	ClientID     string         `json:"client_id"`
+	ClientName   string         `json:"client_name"`
+	RedirectURIs []string       `json:"redirect_uris"`
+	Metadata     map[string]any `json:"metadata"`
 }
 
 // HydraConsentAccept is the body sent to PUT /admin/oauth2/auth/requests/consent/accept.
