@@ -376,9 +376,9 @@ class StreamSupervisor:
                         still_alive.setdefault(wk, []).append(w)
 
             with self._mu:
-                self._retiring = still_alive
                 if self._stop_event.is_set():
                     return
+                self._retiring = still_alive
                 for wk, t in desired.items():
                     if wk in self._workers or wk in self._retiring:
                         continue

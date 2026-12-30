@@ -299,6 +299,53 @@ def test_stream_supervisor_stop_joins_retiring_worker(tmp_path):
         fake.close()
 
 
+def test_stream_supervisor_concurrent_stop_during_reconcile_preserves_retiring(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        started_a = threading.Event()
+        started_b = threading.Event()
+        release = threading.Event()
+
+        def gated_source(target: StreamTarget, stop_event: threading.Event):
+            yield tone(0.6, 0.2)
+            if target.camera_id == "cam-a":
+                started_a.set()
+            else:
+                started_b.set()
+            release.wait(5.0)
+
+        sup = StreamSupervisor(
+            CAL, store, FakeEngine(),
+            attest=Attest(fake.url, StaticToken("producer-token")),
+            min_emit_seconds=0.5, emit_interval_seconds=0.5,
+            chunk_source=gated_source, join_timeout=0.3,
+        )
+        ta = StreamTarget("cam-a", "za", "rtsp://example.invalid/a", integration_id="int-a")
+        tb = StreamTarget("cam-b", "zb", "rtsp://example.invalid/b", integration_id="int-a")
+        sup.reconcile([ta, tb])
+        assert started_a.wait(2.0) and started_b.wait(2.0)
+
+        # Start a reconcile that removes only cam-a (blocks in join_timeout).
+        rec_th = threading.Thread(target=sup.reconcile, args=([tb],))
+        rec_th.start()
+        time.sleep(0.05)
+
+        # While reconcile is blocked joining cam-a, stop() moves BOTH cam-a and cam-b into _retiring.
+        sup.stop(timeout=0.05)
+        rec_th.join(timeout=2.0)
+
+        # Reconcile must NOT overwrite stop()'s _retiring bookkeeping: both survive until released.
+        assert sup.retiring_camera_ids() == ["int-a/cam-a", "int-a/cam-b"]
+
+        release.set()
+        sup.stop(timeout=2.0)
+        assert sup.retiring_camera_ids() == []
+    finally:
+        release.set()
+        fake.close()
+
+
 def test_stream_supervisor_retires_on_disconnect_before_reconnect(tmp_path):
     fake = FakeAttest()
     try:
