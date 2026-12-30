@@ -66,6 +66,8 @@ type ParsedEvent struct {
 	Evidence    perception.Evidence
 	CameraID    string
 	Zone        string
+	EventKind   string
+	Modality    string
 	SourceLabel string
 	IdentityID  string
 	RawScore    float64
@@ -123,15 +125,22 @@ func ParseProtectEvent(ig Integration, body []byte, now time.Time) (ParsedEvent,
 }
 
 // ParseProtectAlarmWebhook decodes a Protect Alarm Manager webhook carrying a
-// named face-profile trigger (e.g., label "Natalie" on cam-g4-ops).
+// face-recognition trigger (supporting both label and Ubiquiti's real
+// sources[].device + triggers[].value + alarm.name payload structure).
 func ParseProtectAlarmWebhook(ig Integration, body []byte, now time.Time) (ParsedEvent, bool, error) {
 	var env struct {
 		Alarm struct {
-			Name     string `json:"name"`
+			Name    string `json:"name"`
+			Sources []struct {
+				Device string `json:"device"`
+				Type   string `json:"type"`
+			} `json:"sources"`
 			Triggers []struct {
 				Device string  `json:"device"`
 				Key    string  `json:"key"`
+				Type   string  `json:"type"`
 				Label  string  `json:"label"`
+				Value  string  `json:"value"`
 				Score  float64 `json:"score"`
 			} `json:"triggers"`
 		} `json:"alarm"`
@@ -139,15 +148,92 @@ func ParseProtectAlarmWebhook(ig Integration, body []byte, now time.Time) (Parse
 	if err := json.Unmarshal(body, &env); err != nil {
 		return ParsedEvent{}, false, fmt.Errorf("parse protect alarm webhook: %w", err)
 	}
+	defaultDevice := ""
+	for _, src := range env.Alarm.Sources {
+		if d := strings.TrimSpace(src.Device); d != "" {
+			defaultDevice = d
+			break
+		}
+	}
+	alarmName := strings.TrimSpace(env.Alarm.Name)
 	for _, tr := range env.Alarm.Triggers {
-		if tr.Key != "face" && tr.Key != "" {
+		trKey := strings.ToLower(strings.TrimSpace(tr.Key))
+		trType := strings.ToLower(strings.TrimSpace(tr.Type))
+		// Require an explicit face trigger kind and let explicit negatives in
+		// EITHER key or type win over positives so conflicting payloads can
+		// never fall back to an aliased alarm.name.
+		isFaceKind := func(s string) bool {
+			return s == "face" || s == "face_recognized" || s == "face_known" ||
+				s == "face_unknown" || s == "face_unrecognized"
+		}
+		isNegKind := func(s string) bool {
+			return s == "face_unknown" || s == "face_unrecognized"
+		}
+		if !isFaceKind(trKey) && !isFaceKind(trType) {
 			continue
+		}
+		explicitNegative := isNegKind(trKey) || isNegKind(trType)
+		device := strings.TrimSpace(tr.Device)
+		if device == "" {
+			device = defaultDevice
+		}
+		if device == "" {
+			return ParsedEvent{}, false, nil
+		}
+		rawLabel := strings.ToLower(strings.TrimSpace(tr.Label))
+		rawValue := strings.ToLower(strings.TrimSpace(tr.Value))
+		if rawLabel == "unknown" || rawLabel == "unrecognized" || rawLabel == "false" ||
+			rawValue == "unknown" || rawValue == "unrecognized" || rawValue == "false" {
+			explicitNegative = true
+		}
+		label := ""
+		if !explicitNegative {
+			if cand := strings.TrimSpace(tr.Label); !IsGenericFaceLabel(cand) {
+				label = cand
+			} else if cand := strings.TrimSpace(tr.Value); !IsGenericFaceLabel(cand) {
+				label = cand
+			} else if alarmName != "" && !IsGenericFaceLabel(alarmName) {
+				// Match alarm.name ONLY on positive triggers when no explicit
+				// unknown/negative signal was present and the name matches an
+				// existing configured alias.
+				for _, a := range ig.Aliases {
+					if a.SourceLabel == alarmName {
+						label = alarmName
+						break
+					}
+				}
+			}
 		}
 		score := tr.Score
 		if score == 0 {
 			score = 0.88
 		}
-		return buildFaceEvent(ig, tr.Device, tr.Label, score, "protect-face-v1", fmt.Sprintf("protect/%s/face", tr.Device), now), true, nil
+		if label == "" {
+			zone := ig.DeviceZone(device)
+			calID := ig.Calibration
+			if calID == "" {
+				calID = "protect-face-v1"
+			}
+			return ParsedEvent{
+				Evidence: perception.Evidence{
+					Subject:     perception.SubjectRef{Key: fmt.Sprintf("protect/%s/face", device), Zone: zone},
+					Modality:    "face",
+					Source:      ig.ID,
+					ObservedAt:  now,
+					ExpiresAt:   now.Add(defaultWebhookTTL),
+					Candidates:  []perception.Candidate{},
+					Calibration: calID,
+				},
+				CameraID:  device,
+				Zone:      zone,
+				EventKind: "face",
+				Modality:  "face",
+			}, true, nil
+		}
+		pe := buildFaceEvent(ig, device, label, score, "protect-face-v1", fmt.Sprintf("protect/%s/face", device), now)
+		pe.EventKind = "face"
+		pe.Modality = "face"
+		return pe, true, nil
 	}
 	return ParsedEvent{}, false, nil
 }
@@ -236,6 +322,8 @@ func ParseGenericWebhook(ig Integration, body []byte, now time.Time) (ParsedEven
 	var pe ParsedEvent
 	pe.CameraID = env.Camera
 	pe.Zone = zone
+	pe.EventKind = mod
+	pe.Modality = mod
 	pe.Evidence = perception.Evidence{
 		Subject:     perception.SubjectRef{Key: subj, Zone: zone},
 		Modality:    mod,
@@ -298,6 +386,8 @@ func buildFaceEvent(ig Integration, cameraID, label string, score float64, defau
 		},
 		CameraID:    cameraID,
 		Zone:        zone,
+		EventKind:   "face",
+		Modality:    "face",
 		SourceLabel: label,
 		IdentityID:  identID,
 		RawScore:    score,

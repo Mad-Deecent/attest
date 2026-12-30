@@ -143,6 +143,8 @@ type Config struct {
 	SecretsKey string `json:"-"`
 	// DiscoveryInterval controls background connector device discovery (default 2m).
 	DiscoveryInterval time.Duration `json:"-"`
+	// StreamBackoff controls the initial reconnect delay for supervised StreamWatchers (default 1s).
+	StreamBackoff time.Duration `json:"-"`
 }
 
 type Server struct {
@@ -156,6 +158,7 @@ type Server struct {
 	connectors        *integration.ConnectorRegistry
 	discovery         *integration.DiscoveryTracker
 	discoveryInterval time.Duration
+	streams           *streamManager
 	dirTracker        *directoryTracker
 	secrets           *secretbox.Box
 	rbac              *decision.RBAC
@@ -165,9 +168,10 @@ type Server struct {
 	bundledOry        *BundledOryConfig
 	data              string
 	live              atomic.Pointer[live]
-	settingsMu        sync.Mutex
-	saveMu            sync.Mutex
-	now               func() time.Time
+	settingsMu         sync.Mutex
+	saveMu             sync.Mutex
+	now                func() time.Time
+	onBeforeIngestLock func() // optional test barrier hook; nil in production
 }
 
 func New(cfg Config, now func() time.Time) (*Server, error) {
@@ -246,6 +250,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		data:              cfg.Data,
 		now:               now,
 	}
+	s.streams = newStreamManager(s, cfg.StreamBackoff)
 	l, err := s.build(st)
 	if err != nil {
 		return nil, err

@@ -85,6 +85,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go srv.StartDiscovery(ctx)
+	go srv.StartStreams(ctx)
 	go srv.StartDirectorySync(ctx)
 	log.Printf("attest listening on %s", cfg.Listen)
 	log.Fatal(http.ListenAndServe(cfg.Listen, srv.Handler()))

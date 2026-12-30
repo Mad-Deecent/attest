@@ -2,7 +2,7 @@
 // custom producers), encrypted API keys, categorized device-picker modal,
 // background auto-discovery badges, zone coverage matrix, and identity alignment.
 
-import { html, put, raw } from '../lib/html.js';
+import { html, put, raw, clock } from '../lib/html.js';
 import { get, post, put as putJSON, del, plain } from '../lib/api.js';
 import { page, loading, loadFailed, problem, announce, narrow, keepFocus } from '../lib/ui.js';
 import { href } from '../lib/router.js';
@@ -15,11 +15,13 @@ import { href } from '../lib/router.js';
  * @typedef {{ sourceLabel: string, identityId?: string, lastSeenAt?: string, lastScore?: number }} SourceAlias
  * @typedef {{ lastCheckedAt?: string, lastError?: string, controller?: string, version?: string,
  *   newDevicesCount: number, newDevices?: Device[] }} DiscoveryStatus
+ * @typedef {{ supported: boolean, state: string, connectedAt?: string, lastEventAt?: string, lastError?: string,
+ *   eventsReceived: number, shadowEvents: number, activeEvents: number, reconnectCount: number }} StreamStatus
  * @typedef {{ id: string, name: string, kind: string, host?: string, protocol?: string, endpoint?: string,
  *   allowSelfSignedTls?: boolean, apiKeyConfigured?: boolean, webhookSecretConfigured?: boolean,
  *   secretsKeyReady?: boolean, calibration?: string, mode: string, enrollUrl?: string, erasureHook?: string,
  *   devices?: Device[], ignoredDeviceIds?: string[], cameras?: Camera[], aliases?: SourceAlias[],
- *   discovery?: DiscoveryStatus }} Integration
+ *   discovery?: DiscoveryStatus, stream?: StreamStatus }} Integration
  * @typedef {{ zone: string, faceSources: string[], voiceSources: string[], maxBand: string, hasAnchor: boolean }} Coverage
  * @typedef {{ id: string, displayName: string, roles: string[] }} Person
  */
@@ -93,6 +95,12 @@ function startPolling() {
       const [igs, cov] = await Promise.all([get('/v1/integrations'), get('/v1/integrations/coverage')]);
       st.integrations = igs || [];
       st.coverage = cov || [];
+      const selIg = st.integrations.find((x) => x.id === st.sel) || st.integrations[0];
+      if (selIg && selIg.mode === 'shadow') {
+        try { st.shadowEvents = await get(`/v1/integrations/${encodeURIComponent(selIg.id)}/shadow-events`) || []; } catch { /* ignore */ }
+      } else {
+        st.shadowEvents = [];
+      }
       draw();
     } catch { /* silent background poll */ }
   }, 5000);
@@ -183,10 +191,11 @@ function view() {
         const newCount = ig.discovery?.newDevicesCount || 0;
         const devCount = (ig.devices && ig.devices.length) || (ig.cameras && ig.cameras.length) || 0;
         const unaligned = (ig.aliases || []).filter((a) => !a.identityId).length;
+        const sState = ig.stream?.state;
         return html`<a class="row r-int" href="${href('sensors', ig.id)}" ${st.sel === ig.id ? raw('aria-current="true"') : ''}>
           <span><span class="name">${ig.name}</span><span class="small dim mono block-sub">${ig.host || ig.id}</span></span>
           <span class="mono small dim ellipsis">${ig.protocol || ig.kind}</span>
-          <span class="hide-sm">${newCount ? html`<span class="pill new">+${newCount} new</span>` : unaligned ? html`<span class="pill warn">${unaligned} unaligned</span>` : html`<span class="mono small dim">${devCount} synced</span>`}</span>
+          <span class="hide-sm chip-list">${sState === 'connected' ? html`<span class="pill ok">streaming</span>` : (sState === 'reconnecting' || sState === 'error') ? html`<span class="pill warn">${sState}</span>` : ''}${newCount ? html`<span class="pill new">+${newCount} new</span>` : unaligned ? html`<span class="pill warn">${unaligned} unaligned</span>` : !sState || sState === 'stopped' ? html`<span class="mono small dim">${devCount} synced</span>` : ''}</span>
           <span class="end"><span class="pill ${ig.mode === 'active' ? 'ok' : 'live'}">${ig.mode}</span></span>
         </a>`;
       }) : html`<p class="note lead">No integrations connected yet. Connect UniFi Protect, Frigate NVR, or a custom producer to start discovering devices and feeding calibrated evidence.</p>`}`;
@@ -207,6 +216,26 @@ function view() {
 }
 
 /** @param {Integration} ig */
+function streamStatusRow(ig) {
+  const s = ig.stream;
+  if (!s || !s.supported) return '';
+  const labels = {
+    connected: { cls: 'ok', txt: 'Streaming' },
+    connecting: { cls: 'live', txt: 'Connecting…' },
+    reconnecting: { cls: 'warn', txt: 'Reconnecting' },
+    error: { cls: 'warn', txt: 'Error' },
+    stopped: { cls: '', txt: 'Stopped' },
+  };
+  const info = labels[/** @type {keyof labels} */ (s.state)] || labels.stopped;
+  return html`<dt>event stream</dt><dd>
+    <span class="pill ${info.cls}">${info.txt}</span>
+    <span class="mono small dim"> ${s.eventsReceived || 0} events · ${s.shadowEvents || 0} shadow / ${s.activeEvents || 0} active</span>
+    ${s.lastEventAt ? html`<span class="small dim"> · last ${clock(s.lastEventAt)}</span>` : ''}
+    ${s.lastError ? html`<div class="small dim mt-4">${s.lastError}</div>` : ''}
+  </dd>`;
+}
+
+/** @param {Integration} ig */
 function integrationDetail(ig) {
   const cams = ig.cameras || [];
   const sensorsList = (ig.devices || []).filter((d) => d.category !== 'camera');
@@ -224,13 +253,17 @@ function integrationDetail(ig) {
       <button type="button" class="btn primary sm" data-sync-ig="${ig.id}">Review new devices</button>
     </div>` : ''}
     <dl class="kv">
-      <dt>webhook url</dt><dd class="mono">${hookURL}</dd>
+      ${streamStatusRow(ig)}
+      <dt>webhook url</dt><dd><span class="copy-chip"><code>${hookURL}</code><button type="button" class="copy-btn" data-copy-hook="${hookURL}">Copy</button></span></dd>
       ${ig.host ? html`<dt>host</dt><dd class="mono">${ig.host}</dd>` : ''}
       ${ig.protocol ? html`<dt>protocol</dt><dd class="mono">${ig.protocol}</dd>` : ''}
       ${ig.apiKeyConfigured ? html`<dt>api key</dt><dd><span class="pill ok">encrypted (AES-256-GCM)</span>${ig.allowSelfSignedTls ? html` <span class="pill">self-signed TLS</span>` : ''}</dd>` : ''}
       ${ig.discovery?.version ? html`<dt>controller</dt><dd class="mono">${ig.discovery.controller || ig.kind} ${ig.discovery.version}</dd>` : ''}
       ${ig.discovery?.lastError ? html`<dt>discovery</dt><dd><span class="pill warn">error</span> <span class="small">${ig.discovery.lastError}</span></dd>` : ''}
     </dl>
+    ${ig.kind === 'unifi-protect' ? html`<details class="more mt-8"><summary>Protect Alarm Manager webhook setup</summary>
+      <p class="small dim mt-8">Protect’s WebSocket streams live <code>motion</code>, <code>entry</code>, <code>person</code>, and unnamed <code>face</code> events automatically. To receive matched face names natively at 0% extra CPU, point an Alarm Manager POST webhook at the URL above with header <code>Authorization: Bearer &lt;webhook-secret&gt;</code> or <code>X-Attest-Token: &lt;webhook-secret&gt;</code>. Unseen personal names appear automatically under Source Aliases below.</p>
+    </details>` : ''}
     ${ig.mode === 'shadow' ? html`<p class="consequence mt-12">Shadow mode: incoming events are validated and logged (${st.shadowEvents.length} recorded) without affecting live beliefs or zone coverage.</p>` : ''}
     <div class="acts">
       ${canSync ? html`<button type="button" class="btn sm" data-sync-ig="${ig.id}">Sync devices</button>` : ''}
@@ -239,6 +272,20 @@ function integrationDetail(ig) {
         : html`<button type="button" class="btn sm" data-shadow="${ig.id}">Move to shadow</button>`}
       <button type="button" class="btn danger sm" data-delete-ig="${ig.id}">Delete</button>
     </div>
+
+    ${ig.mode === 'shadow' ? html`<div class="sec mt-16">
+      <h3>Recent shadow events (${st.shadowEvents.length})</h3>
+      ${st.shadowEvents.length ? html`<table class="glue-table">
+        <thead><tr><th>Time</th><th>Source</th><th>Device / Zone</th><th>Kind</th><th>Label</th></tr></thead>
+        <tbody>${st.shadowEvents.slice(0, 12).map((ev) => html`<tr>
+          <td class="mono small dim">${clock(ev.receivedAt)}</td>
+          <td class="mono small">${ev.transport || 'webhook'}</td>
+          <td class="mono small">${ev.zone || ev.cameraId || '—'}</td>
+          <td><span class="pill">${ev.eventKind || ev.modality || 'event'}</span></td>
+          <td class="mono small">${ev.sourceLabel ? (ev.aligned ? html`${ev.sourceLabel} <span class="pill ok">aligned</span>` : html`${ev.sourceLabel} <span class="pill warn">unaligned</span>`) : html`<span class="dim">anonymous</span>`}</td>
+        </tr>`)}</tbody>
+      </table>` : html`<p class="small dim">Waiting for live events from the WebSocket stream or signed webhook…</p>`}
+    </div>` : ''}
 
     <div class="sec mt-16">
       <h3>Cameras &amp; voice bolt-on (${cams.length})</h3>
@@ -309,6 +356,12 @@ function wire(root) {
   root.querySelector('[data-open-wiz]')?.addEventListener('click', openWizard);
   const sel = (st.integrations || []).find((x) => x.id === st.sel);
   if (!sel) return;
+
+  root.querySelectorAll('[data-copy-hook]').forEach((b) => b.addEventListener('click', async () => {
+    const val = b.getAttribute('data-copy-hook') || '';
+    try { await navigator.clipboard.writeText(val); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }
+    catch { announce(val); }
+  }));
 
   root.querySelectorAll('[data-sync-ig]').forEach((b) => b.addEventListener('click', async () => {
     st.actionErr = '';

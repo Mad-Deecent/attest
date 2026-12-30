@@ -117,3 +117,7 @@ _Avoid_: User database, local auth table
 **Directory Group**:
 A named role or group hydrated from or managed in the **Directory** (`system` access roles such as `attest-admin`, `realm_role`, `group`, or `custom`) that can be imported via the categorized picker and bound to **Permissions** in `Policy`.
 _Avoid_: Tag, bucket
+
+**Event Stream**:
+A supervised, reconnect-backed live event feed from an **Integration** behind the optional `StreamWatcher` capability (such as UniFi Protect's WebSocket `/subscribe/events` or Frigate MQTT). Events obey **Shadow Mode** and **Modality Anchor** invariants identically to webhooks.
+_Avoid_: Live tail, polling job

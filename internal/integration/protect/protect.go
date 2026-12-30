@@ -26,9 +26,11 @@ const (
 	requestTimeout = 10 * time.Second
 )
 
-// Connector implements integration.Connector for UniFi Protect Integration API v1.
+// Connector implements integration.Connector and integration.StreamWatcher for
+// UniFi Protect Integration API v1.
 type Connector struct {
-	Now func() time.Time
+	Now          func() time.Time
+	PingInterval time.Duration
 }
 
 func (c Connector) Kind() string { return integration.KindUniFiProtect }

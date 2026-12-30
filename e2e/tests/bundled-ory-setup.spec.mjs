@@ -233,6 +233,43 @@ test('bundled Ory one-click setup, first sign-in, sign-out, and repeat sign-in w
   expect(igsAfterSync[0].devices.some((d) => d.id === 'cam-office')).toBe(true);
   expect(igsAfterSync[0].ignoredDeviceIds).toContain('sen-laundry');
 
+  // Verify live WSS event stream connects, records in Shadow Mode, and feeds Presence once promoted.
+  await expect(page.locator('.detail', { hasText: 'Streaming' })).toBeVisible({ timeout: 10_000 });
+  const emitShadow = await postSelfSignedControl(`${PROTECT_HOST}/__control/emit-event`);
+  expect(emitShadow).toBe(200);
+  await expect(page.locator('.detail', { hasText: 'Recent shadow events' })).toBeVisible();
+  const shadowRow = page.locator('.detail .sec', { hasText: 'Recent shadow events' }).locator('tbody tr');
+  await expect(shadowRow).toHaveCount(1, { timeout: 10_000 });
+  await expect(shadowRow).toContainText('stream');
+  await expect(shadowRow).toContainText('great-room');
+  await expect(shadowRow).toContainText('face');
+
+  const presDuringShadow = await page.evaluate(async () => (await fetch('/v1/presence')).json());
+  expect(presDuringShadow).toEqual([]);
+
+  await page.getByRole('button', { name: 'Promote to active' }).click();
+  await expect(page.locator('.detail .pill.ok', { hasText: 'active' })).toBeVisible();
+  const emitActive = await postSelfSignedControl(`${PROTECT_HOST}/__control/emit-event`);
+  expect(emitActive).toBe(200);
+
+  await expect.poll(async () => {
+    const pres = await page.evaluate(async () => (await fetch('/v1/presence')).json());
+    return Array.isArray(pres) && pres.some((p) => p.subject?.zone === 'great-room' && String(p.subject?.key || '').startsWith('unifi-protect/cam-living/'));
+  }, { timeout: 10_000 }).toBe(true);
+
+  await page.getByRole('link', { name: 'Presence' }).click();
+  await expect(page.getByRole('heading', { name: 'Presence' })).toBeVisible();
+  await expect(page.locator('#main', { hasText: 'great-room' })).toBeVisible();
+
+  // Demote back to shadow and verify retired source evidence disappears from Presence.
+  await page.getByRole('link', { name: 'Sensors & Integrations' }).click();
+  await page.getByRole('button', { name: 'Move to shadow' }).click();
+  await expect(page.locator('.detail .pill.live', { hasText: 'shadow' })).toBeVisible();
+  await expect.poll(async () => {
+    const pres = await page.evaluate(async () => (await fetch('/v1/presence')).json());
+    return Array.isArray(pres) ? pres.length : -1;
+  }, { timeout: 10_000 }).toBe(0);
+
   expect(cspViolations, `CSP violations detected in Protect flow: ${JSON.stringify(cspViolations)}`).toEqual([]);
   expect(pageErrors, `Page errors detected in Protect flow: ${pageErrors.join(' | ')}`).toEqual([]);
   expect(consoleErrors, `Console errors detected in Protect flow: ${consoleErrors.join(' | ')}`).toEqual([]);
