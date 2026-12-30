@@ -213,6 +213,11 @@ jobs:
           assert "token" not in fcfg["attest"] and fcfg["attest"]["tokenFile"] == "/run/attest-internal/face.token"
           assert fcfg["triggerLoopbackOnly"] is True
           assert fcfg["enroll"]["corsOrigin"] == "https://attest.example.com"
+          by_name = {c["name"]: c for c in spec["containers"]}
+          v_tok = next(m for m in by_name["attest-voice"]["volumeMounts"] if m["name"] == "producer-tokens")
+          f_tok = next(m for m in by_name["attest-face"]["volumeMounts"] if m["name"] == "producer-tokens")
+          assert v_tok["subPath"] == "voice.token" and v_tok["mountPath"] == "/run/attest-internal/voice.token"
+          assert f_tok["subPath"] == "face.token" and f_tok["mountPath"] == "/run/attest-internal/face.token"
           print("bundled voice & face sidecar checks passed")
           PY
 

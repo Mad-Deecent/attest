@@ -429,7 +429,8 @@ spec:
               mountPath: /etc/attest-voice
               readOnly: true
             - name: producer-tokens
-              mountPath: /run/attest-internal
+              mountPath: /run/attest-internal/voice.token
+              subPath: voice.token
               readOnly: true
             - name: tmp-voice
               mountPath: /tmp
@@ -481,7 +482,8 @@ spec:
               mountPath: /etc/attest-face
               readOnly: true
             - name: producer-tokens
-              mountPath: /run/attest-internal
+              mountPath: /run/attest-internal/face.token
+              subPath: face.token
               readOnly: true
             - name: tmp-face
               mountPath: /tmp

@@ -113,6 +113,23 @@ func TestFaceCamerasAuthAndShadowMode(t *testing.T) {
 	if len(got) != 1 || got[0].CameraID != "cam-living" || got[0].APIKey != "cam-secret" {
 		t.Fatalf("unexpected face cameras: %+v", got)
 	}
+
+	// Unset faceProducer must fail closed (403), never exposing decrypted API keys.
+	unsetSrv, err := New(Config{
+		Data:       filepath.Join(t.TempDir(), "attest.json"),
+		SecretsKey: key,
+		Tokens:     map[string]Principal{"any-prod": {Kind: KindProducer, ID: "any"}},
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("new unset server: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/producers/face/cameras", nil)
+	req.Header.Set("Authorization", "Bearer any-prod")
+	rec := httptest.NewRecorder()
+	unsetSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unset faceProducer: got %d, want 403 (%s)", rec.Code, rec.Body.String())
+	}
 }
 
 func fetchFaceCameras(t *testing.T, h http.Handler, tok string) []faceCameraTarget {
@@ -241,10 +258,14 @@ func TestFaceTriggerClientCooldownAndShutdown(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(hits) != 2 || hits[0].EventID != "ev-1" || hits[1].EventID != "ev-3" {
+	if len(hits) != 2 || hits[0].IntegrationID != "nvr" || hits[0].EventID != "ev-1" || hits[1].EventID != "ev-3" {
 		t.Fatalf("unexpected trigger hits: %+v", hits)
 	}
 	if auths[0] != "Bearer trig-tok" {
 		t.Fatalf("unexpected auth header: %q", auths[0])
+	}
+	// Non-loopback trigger URL must be rejected.
+	if newFaceTriggerClient("http://evil.example.com:8432/trigger", "tok", time.Now) != nil {
+		t.Fatalf("expected non-loopback trigger URL to be rejected")
 	}
 }

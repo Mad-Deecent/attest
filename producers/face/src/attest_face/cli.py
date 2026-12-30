@@ -75,12 +75,14 @@ def _build_camera_sync(attest, static_cameras, snapshots, svc):  # type: ignore[
             log.warning("face camera sync failed: %s", e)
             return
         for row in rows:
+            int_id = str(row.get("integrationId") or "").strip()
             cam_id = str(row.get("cameraId") or "").strip()
             zone = str(row.get("zone") or "").strip()
             snap_url = str(row.get("snapshotUrl") or "").strip()
             if not cam_id or not zone or not snap_url:
                 continue
-            merged[cam_id] = CameraTarget(
+            key = f"{int_id}/{cam_id}" if int_id else cam_id
+            merged[key] = CameraTarget(
                 camera_id=cam_id,
                 zone=zone,
                 snapshot_url=snap_url,

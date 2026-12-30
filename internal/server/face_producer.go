@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -34,7 +35,9 @@ type faceCameraTarget struct {
 // ModeActive integrations only. Responses carry Cache-Control: no-store and are
 // restricted to authenticated face producers.
 func (s *Server) listFaceCameras(w http.ResponseWriter, r *http.Request, p Principal) {
-	if s.enroll.faceProducer != "" && p.ID != s.enroll.faceProducer {
+	// Fail closed: never expose decrypted integration API keys unless an explicit
+	// faceProducer principal is configured and matches the caller.
+	if s.enroll.faceProducer == "" || p.ID != s.enroll.faceProducer {
 		fail(w, http.StatusForbidden, "only the configured face producer may list face cameras")
 		return
 	}
@@ -90,9 +93,10 @@ func (s *Server) listFaceCameras(w http.ResponseWriter, r *http.Request, p Princ
 }
 
 type faceTriggerJob struct {
-	CameraID string `json:"cameraId"`
-	Zone     string `json:"zone"`
-	EventID  string `json:"eventId,omitempty"`
+	IntegrationID string `json:"integrationId,omitempty"`
+	CameraID      string `json:"cameraId"`
+	Zone          string `json:"zone"`
+	EventID       string `json:"eventId,omitempty"`
 }
 
 // faceTriggerClient dispatches non-blocking POST /trigger requests to a
@@ -110,10 +114,23 @@ type faceTriggerClient struct {
 	lastSent map[string]time.Time
 }
 
+func isLoopbackTriggerURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+}
+
 func newFaceTriggerClient(triggerURL, token string, now func() time.Time) *faceTriggerClient {
 	u := strings.TrimSpace(triggerURL)
 	t := strings.TrimSpace(token)
 	if u == "" || t == "" {
+		return nil
+	}
+	if !isLoopbackTriggerURL(u) {
+		log.Printf("face trigger disabled: URL must target pod loopback (127.0.0.1, ::1, or localhost)")
 		return nil
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -150,7 +167,7 @@ func (c *faceTriggerClient) enqueue(integrationID, cameraID, zone, eventID strin
 	c.mu.Unlock()
 
 	select {
-	case c.ch <- faceTriggerJob{CameraID: cameraID, Zone: zone, EventID: eventID}:
+	case c.ch <- faceTriggerJob{IntegrationID: integrationID, CameraID: cameraID, Zone: zone, EventID: eventID}:
 	default:
 		// Drop under burst load rather than blocking live WebSocket ingestion.
 	}

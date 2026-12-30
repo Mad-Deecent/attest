@@ -160,21 +160,23 @@ class TriggerService:
         return 200, {"identityId": identity, "deleted": True, "held": held}
 
     def handle_trigger(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        integration_id = str(payload.get("integrationId") or "").strip()
         camera_id = str(payload.get("cameraId") or "").strip()
         if not camera_id:
             return 400, {"error": "cameraId is required"}
+        cam_key = f"{integration_id}/{camera_id}" if integration_id else camera_id
         event_id = str(payload.get("eventId") or uuid.uuid4().hex[:12]).strip()
-        zone = str(payload.get("zone") or self._zone_for(camera_id) or "").strip()
+        zone = str(payload.get("zone") or self._zone_for(cam_key) or "").strip()
         if not zone:
             return 400, {"error": "zone is required for camera"}
 
         try:
-            jpeg = self.snapshots.fetch(camera_id)
+            jpeg = self.snapshots.fetch(cam_key)
         except UnknownCameraError:
             if not self._maybe_sync_unknown_camera():
                 return 404, {"error": "camera is not configured"}
             try:
-                jpeg = self.snapshots.fetch(camera_id)
+                jpeg = self.snapshots.fetch(cam_key)
             except UnknownCameraError:
                 return 404, {"error": "camera is not configured"}
             except SnapshotError as e:
@@ -186,11 +188,11 @@ class TriggerService:
 
         with self._lock:
             try:
-                res = self.processor.process_snapshot(camera_id, zone, event_id, jpeg)
+                res = self.processor.process_snapshot(cam_key, zone, event_id, jpeg)
             except ValueError as e:
                 return 422, {"error": str(e)}
             except Exception as e:
-                log.error("face inference failed for %s: %s", camera_id, type(e).__name__)
+                log.error("face inference failed for %s: %s", cam_key, type(e).__name__)
                 return 500, {"error": "face inference failed"}
         return 200, res.to_json()
 

@@ -40,7 +40,11 @@ class Store:
 
     def _write(self, data: dict) -> None:
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.dir, 0o700)
+        try:
+            os.chmod(self.dir, 0o700)
+        except PermissionError:
+            # Mounted Kubernetes subPath volumes may be root-owned with fsGroup writability.
+            pass
         tmp = self.path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:

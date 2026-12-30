@@ -366,3 +366,26 @@ def test_face_enroll_and_delete_endpoints_and_token_file(tmp_path):
         stop.set()
         th.join(timeout=2.0)
         fake.close()
+
+
+def test_trigger_service_namespaces_duplicate_camera_ids_by_integration(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        snaps = FakeSnapshotSource({
+            "int-a/cam-1": make_jpeg(color=(255, 0, 0)),
+            "int-b/cam-1": make_jpeg(color=(0, 0, 255)),
+        })
+        proc = FaceProcessor(FakeFaceEngine([make_det()]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+        svc = TriggerService(
+            proc, snaps, trigger_token="trig",
+            camera_zones={"int-a/cam-1": "zone-a", "int-b/cam-1": "zone-b"},
+        )
+        code, body = svc.handle_trigger({"integrationId": "int-b", "cameraId": "cam-1", "eventId": "e-7"})
+        assert code == 200
+        assert body["zone"] == "zone-b"
+        assert body["cameraId"] == "int-b/cam-1"
+        assert snaps.calls == ["int-b/cam-1"]
+        assert fake.requests[-1][1]["subject"] == {"key": "face/int-b/cam-1/e-7/0", "zone": "zone-b"}
+    finally:
+        fake.close()

@@ -169,10 +169,8 @@ func readTrimmedSecretFile(path string) (string, error) {
 }
 
 func initBundledTokens(dir string) error {
+	// Do not chmod the mounted emptyDir root (fsGroup owns group, not owner, under non-root UID 65532).
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	for _, name := range []string{"voice.token", "face.token"} {
