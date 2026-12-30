@@ -62,6 +62,40 @@ def cmd_run(cfg: Config, a: argparse.Namespace) -> int:
     return 0
 
 
+def _build_camera_sync(attest, static_cameras, snapshots, svc):  # type: ignore[no-untyped-def]
+    from .snapshot import CameraTarget
+
+    log = logging.getLogger("attest_face.sync")
+
+    def sync_once() -> None:
+        merged = dict(static_cameras)
+        try:
+            rows = attest.list_face_cameras()
+        except Exception as e:
+            log.warning("face camera sync failed: %s", e)
+            return
+        for row in rows:
+            int_id = str(row.get("integrationId") or "").strip()
+            cam_id = str(row.get("cameraId") or "").strip()
+            zone = str(row.get("zone") or "").strip()
+            snap_url = str(row.get("snapshotUrl") or "").strip()
+            if not cam_id or not zone or not snap_url:
+                continue
+            key = f"{int_id}/{cam_id}" if int_id else cam_id
+            merged[key] = CameraTarget(
+                camera_id=cam_id,
+                zone=zone,
+                snapshot_url=snap_url,
+                api_key=str(row.get("apiKey") or ""),
+                api_key_header=str(row.get("apiKeyHeader") or "X-API-KEY"),
+                allow_self_signed_tls=bool(row.get("allowSelfSignedTls", False)),
+            )
+        snapshots.update_cameras(merged)
+        svc.set_camera_zones({cid: c.zone for cid, c in merged.items()})
+
+    return sync_once
+
+
 def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
     from .models import EMBEDDING_MODEL
     from .pipeline import FaceProcessor
@@ -74,16 +108,35 @@ def cmd_serve(cfg: Config, a: argparse.Namespace) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop_event.set())
 
+    attest = cfg.attest()
     proc = FaceProcessor(
         _models(cfg), Store(cfg.data_dir), cfg.load_calibration(),
-        active_model=EMBEDDING_MODEL, attest=cfg.attest(), ttl=cfg.ttl_seconds, min_score=cfg.min_score,
+        active_model=EMBEDDING_MODEL, attest=attest, ttl=cfg.ttl_seconds, min_score=cfg.min_score,
     )
     snapshots = AllowlistedSnapshotSource(cfg.cameras)
+    sync_cb = None
     svc = TriggerService(
         proc, snapshots,
         trigger_token=cfg.trigger_token,
         camera_zones={cid: c.zone for cid, c in cfg.cameras.items()},
+        trigger_loopback_only=cfg.trigger_loopback_only,
+        cors_origin=cfg.cors_origin,
+        max_enroll_body=cfg.max_enroll_body_bytes,
+        min_enroll_score=cfg.min_enroll_score,
+        min_enroll_face_px=cfg.min_enroll_face_px,
+        embedding_model=EMBEDDING_MODEL,
     )
+    if cfg.sync_cameras:
+        sync_cb = _build_camera_sync(attest, cfg.cameras, snapshots, svc)
+        svc._sync_callback = sync_cb
+        sync_cb()
+
+        def _sync_loop() -> None:
+            while not stop_event.wait(cfg.sync_interval_seconds):
+                sync_cb()
+
+        threading.Thread(target=_sync_loop, name="face-camera-sync", daemon=True).start()
+
     serve(svc, a.listen or cfg.listen, stop_event=stop_event)
     return 0
 

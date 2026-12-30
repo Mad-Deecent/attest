@@ -67,8 +67,10 @@ class FakeSnapshotSource:
 
 
 class FakeAttest:
-    def __init__(self, token: str = "face-token"):
+    def __init__(self, token: str = "face-token", tickets: dict[str, str] | None = None, deletions: dict[str, str] | None = None):
         self.token = token
+        self.tickets = dict(tickets or {})
+        self.deletions = dict(deletions or {})
         self.requests: list[tuple[str, dict[str, Any], str]] = []
         fake = self
 
@@ -87,6 +89,12 @@ class FakeAttest:
                     return self._send(202, None)
                 if self.path == "/v1/retirements":
                     return self._send(204, None)
+                if self.path == "/v1/face-enrollment-tickets/redeem":
+                    ident = fake.tickets.pop(body.get("ticket", ""), None)
+                    return self._send(200, {"identityId": ident}) if ident else self._send(404, {"error": "unknown ticket"})
+                if self.path == "/v1/face-deletion-tickets/redeem":
+                    ident = fake.deletions.pop(body.get("ticket", ""), None)
+                    return self._send(200, {"identityId": ident, "hadFace": True}) if ident else self._send(404, {"error": "unknown ticket"})
                 self._send(404, {"error": "not found"})
 
             def _send(self, code: int, body: Any) -> None:

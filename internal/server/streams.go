@@ -63,6 +63,9 @@ func (s *Server) StartStreams(ctx context.Context) {
 	s.streams.parentCtx = ctx
 	s.streams.mu.Unlock()
 
+	if s.faceTrigger != nil {
+		go s.faceTrigger.run(ctx)
+	}
 	s.reconcileStreams()
 	<-ctx.Done()
 
@@ -361,6 +364,9 @@ func (s *Server) ingestStreamEvent(integrationID string, gen uint64, ev integrat
 		return
 	}
 	s.streams.recordEvent(integrationID, gen, now, false)
+	if s.faceTrigger != nil && (ev.Kind == "face" || ev.Kind == "person") && pe.CameraID != "" && pe.Zone != "" {
+		s.faceTrigger.enqueue(ig.ID, pe.CameraID, pe.Zone, ev.EventID)
+	}
 }
 
 // recordObservedAlias surfaces unseen non-generic face labels as unaligned

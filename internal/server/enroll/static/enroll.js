@@ -89,6 +89,108 @@
     });
   })();
 
+  // --- face enrollment & deletion ------------------------------------------
+
+  (function face() {
+    var box = $("face-enroll");
+    var fileInput = $("face-file");
+    var say = $("face-status");
+    if (!box || !fileInput || !say) return;
+
+    fileInput.addEventListener("change", function () {
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      say.textContent = "Checking your photo...";
+      fetch("/enroll/face-ticket", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": box.dataset.csrf }
+      }).then(function (r) {
+        if (r.status === 401) throw new Error("signed out");
+        if (!r.ok) throw new Error("ticket");
+        return r.json();
+      }).then(function (t) {
+        return fetch(box.dataset.faceUrl, {
+          method: "POST",
+          headers: {
+            "Authorization": "Bearer " + t.ticket,
+            "Content-Type": file.type || "image/jpeg"
+          },
+          body: file
+        }).catch(function () { throw new Error("unreachable"); });
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (r.status === 201) {
+            window.location.assign("/enroll?step=manage&done=saved");
+            return;
+          }
+          if (r.status === 422) {
+            var msgs = {
+              no_face: "No clear face was detected. Try a brighter, front-facing photo.",
+              multiple_faces: "More than one face was detected. Use a photo with only you in it.",
+              low_quality: "Your face is too small in the photo. Move closer and try again."
+            };
+            say.textContent = msgs[body.reason] || body.error || "That photo could not be used.";
+            return;
+          }
+          if (r.status === 413) {
+            say.textContent = "That photo is too large. Please choose a smaller image.";
+            return;
+          }
+          say.textContent = (typeof body.error === "string" && r.status === 502)
+            ? body.error
+            : "Your face could not be saved. Try again in a moment.";
+        });
+      }).catch(function (err) {
+        if (err.message === "signed out") say.textContent = "Your sign-in has expired. Reload and sign in again.";
+        else if (err.message === "unreachable") say.textContent = "The face service could not be reached. Try again in a moment.";
+        else say.textContent = "Your face could not be saved. Try again in a moment.";
+      }).finally(function () {
+        fileInput.value = "";
+      });
+    });
+
+    var ask = $("face-forget-ask"), confirm = $("face-forget-confirm"), yes = $("face-forget-yes"), no = $("face-forget-no");
+    if (!ask || !confirm || !yes || !no) return;
+    ask.addEventListener("click", function () { ask.hidden = true; confirm.hidden = false; say.textContent = ""; no.focus(); });
+    no.addEventListener("click", function () { confirm.hidden = true; ask.hidden = false; ask.focus(); });
+    yes.addEventListener("click", function () {
+      yes.disabled = true;
+      no.disabled = true;
+      say.textContent = "Deleting your face...";
+      fetch("/enroll/face-deletion-ticket", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": box.dataset.csrf }
+      }).then(function (r) {
+        if (r.status === 401) throw new Error("signed out");
+        if (!r.ok) throw new Error("ticket");
+        return r.json();
+      }).then(function (t) {
+        return fetch(box.dataset.faceUrl, {
+          method: "DELETE",
+          headers: { "Authorization": "Bearer " + t.ticket }
+        }).catch(function () { throw new Error("unreachable"); });
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (r.ok) {
+            window.location.assign("/enroll?step=manage&done=revoked");
+            return;
+          }
+          yes.disabled = false;
+          no.disabled = false;
+          say.textContent = (typeof body.error === "string" && r.status === 502)
+            ? body.error
+            : "Your face could not be deleted. Try again in a moment.";
+        });
+      }).catch(function () {
+        yes.disabled = false;
+        no.disabled = false;
+        say.textContent = "The face service could not be reached. Try again in a moment.";
+      });
+    });
+  })();
+
   // --- the guided recording -----------------------------------------------------
 
   // The person says short lines one at a time while a rough, in-browser

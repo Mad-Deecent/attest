@@ -30,6 +30,24 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
+          {{- if $.Values.producers.voice.bundled.enabled }}
+          - path: /voice-enroll
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "attest.fullname" $ }}
+                port:
+                  name: voice
+          {{- end }}
+          {{- if $.Values.producers.face.bundled.enabled }}
+          - path: /face-enroll
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "attest.fullname" $ }}
+                port:
+                  name: face
+          {{- end }}
           {{- range .paths }}
           - path: {{ .path }}
             pathType: {{ .pathType }}

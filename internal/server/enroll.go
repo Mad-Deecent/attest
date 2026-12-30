@@ -30,6 +30,12 @@ type EnrollConfig struct {
 	// VoiceProducer is the principal id of the voice producer. When set, only
 	// it may redeem enrollment tickets; any other producer is refused.
 	VoiceProducer string `json:"voiceProducer,omitempty"`
+	// FaceURL is the face producer's enrollment endpoint. The browser posts
+	// the photo there directly; attest never receives images.
+	FaceURL string `json:"faceUrl,omitempty"`
+	// FaceProducer is the principal id of the face producer. When set, only
+	// it may redeem face enrollment/deletion tickets or list face cameras.
+	FaceProducer string `json:"faceProducer,omitempty"`
 }
 
 const (
@@ -54,6 +60,8 @@ type session struct {
 const (
 	purposeEnroll      = "enroll"
 	purposeDeleteVoice = "delete-voice"
+	purposeEnrollFace  = "enroll-face"
+	purposeDeleteFace  = "delete-face"
 )
 
 type ticket struct {
@@ -68,6 +76,8 @@ type ticket struct {
 type enrollment struct {
 	voiceURL      string
 	voiceProducer string
+	faceURL       string
+	faceProducer  string
 	mu            sync.Mutex
 	sessions      map[string]session
 	tickets       map[string]ticket
@@ -77,6 +87,8 @@ func newEnrollment(cfg EnrollConfig) *enrollment {
 	return &enrollment{
 		voiceURL:      cfg.VoiceURL,
 		voiceProducer: cfg.VoiceProducer,
+		faceURL:       cfg.FaceURL,
+		faceProducer:  cfg.FaceProducer,
 		sessions:      map[string]session{},
 		tickets:       map[string]ticket{},
 	}
@@ -179,6 +191,8 @@ func (s *Server) enrollRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /enroll/logout", s.canonical(s.withSession(s.enrollLogout)))
 	mux.Handle("POST /enroll/ticket", s.canonical(s.withSession(s.enrollTicket)))
 	mux.Handle("POST /enroll/voice-deletion-ticket", s.canonical(s.withSession(s.voiceDeletionTicket)))
+	mux.Handle("POST /enroll/face-ticket", s.canonical(s.withSession(s.faceEnrollTicket)))
+	mux.Handle("POST /enroll/face-deletion-ticket", s.canonical(s.withSession(s.faceDeletionTicket)))
 	mux.Handle("POST /enroll/consent", s.canonical(s.withSession(s.enrollConsent)))
 	mux.Handle("POST /enroll/revoke", s.canonical(s.withSession(s.enrollRevoke)))
 	// The route used to be spelled /enrol; keep old bookmarks and
@@ -246,7 +260,8 @@ func (s *Server) withSession(next sessionHandler) http.HandlerFunc {
 		if !ok {
 			// The page fetches tickets; it needs an answer it can read, not
 			// a redirect to HTML.
-			if r.URL.Path == "/enroll/ticket" || r.URL.Path == "/enroll/voice-deletion-ticket" {
+			if r.URL.Path == "/enroll/ticket" || r.URL.Path == "/enroll/voice-deletion-ticket" ||
+				r.URL.Path == "/enroll/face-ticket" || r.URL.Path == "/enroll/face-deletion-ticket" {
 				fail(w, http.StatusUnauthorized, "not signed in")
 				return
 			}
@@ -594,6 +609,77 @@ func (s *Server) redeemDeletionTicket(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	reply(w, http.StatusOK, map[string]any{"identityId": id, "hadVoice": prev != nil})
+}
+
+func (s *Server) faceEnrollTicket(w http.ResponseWriter, _ *http.Request, _ string, sess session) {
+	if s.enroll.faceURL == "" {
+		fail(w, http.StatusNotFound, "no face producer is configured")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	reply(w, http.StatusOK, map[string]string{"ticket": s.enroll.issueTicket(sess.identityID, purposeEnrollFace, s.now())})
+}
+
+func (s *Server) faceDeletionTicket(w http.ResponseWriter, _ *http.Request, _ string, sess session) {
+	if s.enroll.faceURL == "" {
+		fail(w, http.StatusNotFound, "no face producer is configured")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	reply(w, http.StatusOK, map[string]string{"ticket": s.enroll.issueTicket(sess.identityID, purposeDeleteFace, s.now())})
+}
+
+func (s *Server) redeemFaceTicket(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if s.enroll.faceProducer != "" && p.ID != s.enroll.faceProducer {
+		fail(w, http.StatusForbidden, "only the configured face producer may redeem face enrollment tickets")
+		return
+	}
+	id, ok := s.enroll.redeem(body.Ticket, purposeEnrollFace, s.now())
+	if !ok || !s.registry.MarkFaceEnrolled(id, s.now()) {
+		fail(w, http.StatusNotFound, "unknown, used, or expired ticket")
+		return
+	}
+	if !s.commit(w) {
+		return
+	}
+	reply(w, http.StatusOK, map[string]string{"identityId": id})
+}
+
+func (s *Server) redeemFaceDeletionTicket(w http.ResponseWriter, r *http.Request, p Principal) {
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if s.enroll.faceProducer != "" && p.ID != s.enroll.faceProducer {
+		fail(w, http.StatusForbidden, "only the configured face producer may redeem face deletion tickets")
+		return
+	}
+	now := s.now()
+	id, ok := s.enroll.redeem(body.Ticket, purposeDeleteFace, now)
+	if !ok {
+		fail(w, http.StatusNotFound, "unknown, used, or expired ticket")
+		return
+	}
+	prev, ok := s.registry.SetFaceEnrolledAt(id, nil, now)
+	if !ok {
+		fail(w, http.StatusNotFound, "unknown, used, or expired ticket")
+		return
+	}
+	if err := s.save(); err != nil {
+		log.Printf("save state: %v", err)
+		s.registry.SetFaceEnrolledAt(id, prev, now)
+		fail(w, http.StatusInternalServerError, "could not save state; delete nothing")
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"identityId": id, "hadFace": prev != nil})
 }
 
 func (s *Server) enrollConsent(w http.ResponseWriter, r *http.Request, _ string, sess session) {

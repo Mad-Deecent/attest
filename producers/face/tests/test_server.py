@@ -276,3 +276,116 @@ def test_trigger_server_drain_timeout_bounds_shutdown(tmp_path):
         release.set()
         stop.set()
         fake.close()
+
+
+def test_face_enroll_and_delete_endpoints_and_token_file(tmp_path):
+    from attest_face.config import Config
+
+    tok_file = tmp_path / "face.token"
+    tok_file.write_text("face-token\n")
+    cfg_path = tmp_path / "face.json"
+    cfg_path.write_text(json.dumps({
+        "attest": {"url": "http://127.0.0.1:8420", "tokenFile": str(tok_file)},
+        "triggerTokenFile": str(tok_file),
+        "triggerLoopbackOnly": True,
+        "syncCameras": True,
+        "enroll": {"corsOrigin": "https://attest.example.com"},
+    }))
+    cfg = Config.load(cfg_path)
+    assert cfg.credentials().token() == "face-token"
+    assert cfg.trigger_token == "face-token"
+    assert cfg.trigger_loopback_only is True
+    assert cfg.sync_cameras is True
+
+    fake = FakeAttest(tickets={"t-enroll": "id-alice"}, deletions={"t-del": "id-alice"})
+    store = Store(tmp_path)
+    snaps = FakeSnapshotSource({})
+    proc = FaceProcessor(FakeFaceEngine([make_det()]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+    svc = TriggerService(
+        proc, snaps, trigger_token="trig",
+        cors_origin="https://attest.example.com",
+        min_enroll_score=0.7, min_enroll_face_px=64.0,
+        embedding_model="fake-face",
+    )
+
+    # Disallowed photo (face too small) returns 422 WITHOUT burning the single-use ticket.
+    small_proc = FaceProcessor(FakeFaceEngine([make_det(w=32, h=32)]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+    small_svc = TriggerService(small_proc, snaps, trigger_token="trig", min_enroll_face_px=64.0, embedding_model="fake-face")
+    code, body = small_svc.handle_enroll("t-enroll", make_jpeg())
+    assert code == 422 and body["reason"] == "low_quality"
+    assert "t-enroll" in fake.tickets
+
+    port = _free_port()
+    stop = threading.Event()
+    th = threading.Thread(target=serve, args=(svc, f"127.0.0.1:{port}"), kwargs={"stop_event": stop}, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                with urllib.request.urlopen(f"{base}/face-enroll", timeout=1) as r:
+                    assert r.status == 200
+                    assert json.loads(r.read())["minFacePx"] == 64.0
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+        # Wrong Origin -> 403.
+        req_bad_origin = urllib.request.Request(
+            f"{base}/face-enroll", data=make_jpeg(), method="POST",
+            headers={"Authorization": "Bearer t-enroll", "Origin": "https://evil.example.com", "Content-Type": "image/jpeg"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req_bad_origin, timeout=2)
+        assert exc.value.code == 403
+
+        # Valid upload via /face-enroll -> 201 and stored in faceprints.json.
+        req_ok = urllib.request.Request(
+            f"{base}/face-enroll", data=make_jpeg(), method="POST",
+            headers={"Authorization": "Bearer t-enroll", "Origin": "https://attest.example.com", "Content-Type": "image/jpeg"},
+        )
+        with urllib.request.urlopen(req_ok, timeout=2) as r:
+            assert r.status == 201
+            out = json.loads(r.read())
+        assert out == {"identityId": "id-alice", "samples": 1, "replaced": False}
+        assert store.get("id-alice") is not None
+
+        # Delete via /face-enroll -> 200 and removed from faceprints.json.
+        req_del = urllib.request.Request(
+            f"{base}/face-enroll", method="DELETE",
+            headers={"Authorization": "Bearer t-del", "Origin": "https://attest.example.com"},
+        )
+        with urllib.request.urlopen(req_del, timeout=2) as r:
+            assert r.status == 200
+            assert json.loads(r.read()) == {"identityId": "id-alice", "deleted": True, "held": True}
+        assert store.get("id-alice") is None
+    finally:
+        stop.set()
+        th.join(timeout=2.0)
+        fake.close()
+
+
+def test_trigger_service_namespaces_duplicate_camera_ids_by_integration(tmp_path):
+    fake = FakeAttest()
+    try:
+        store = Store(tmp_path)
+        snaps = FakeSnapshotSource({
+            "int-a/cam-1": make_jpeg(color=(255, 0, 0)),
+            "int-b/cam-1": make_jpeg(color=(0, 0, 255)),
+        })
+        proc = FaceProcessor(FakeFaceEngine([make_det()]), store, CAL, attest=Attest(fake.url, StaticToken("face-token")))
+        svc = TriggerService(
+            proc, snaps, trigger_token="trig",
+            camera_zones={"int-a/cam-1": "zone-a", "int-b/cam-1": "zone-b"},
+        )
+        code, body = svc.handle_trigger({"integrationId": "int-b", "cameraId": "cam-1", "eventId": "e-7"})
+        assert code == 200
+        assert body["zone"] == "zone-b"
+        assert body["cameraId"] == "int-b/cam-1"
+        assert snaps.calls == ["int-b/cam-1"]
+        assert fake.requests[-1][1]["subject"] == {"key": "face/int-b/cam-1/e-7/0", "zone": "zone-b"}
+    finally:
+        fake.close()

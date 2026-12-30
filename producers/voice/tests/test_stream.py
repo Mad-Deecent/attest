@@ -455,3 +455,41 @@ def test_config_loads_live_stream_fields(tmp_path):
     assert len(cfg.streams) == 1
     assert cfg.streams[0].camera_id == "cam-1"
     assert cfg.streams[0].allow_self_signed_tls is True
+
+
+def test_config_loads_token_file_and_voice_enroll_path(tmp_path):
+    import json
+    from attest_voice.server import serve
+
+    tok_file = tmp_path / "voice.token"
+    tok_file.write_text("file-tok-123\n")
+    cfg_path = tmp_path / "voice.json"
+    cfg_path.write_text(f'{{"attest":{{"url":"http://127.0.0.1:8420","tokenFile":"{tok_file}"}}}}')
+    cfg = Config.load(cfg_path)
+    assert cfg.credentials().token() == "file-tok-123"
+
+    fake = FakeAttest()
+    svc = EnrollService(Attest(fake.url, StaticToken("producer-token")), FakeEngine(), Store(tmp_path),
+                        model="fake", min_seconds=15.0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    stop = threading.Event()
+    th = threading.Thread(target=serve, args=(svc, f"127.0.0.1:{port}"), kwargs={"stop_event": stop}, daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/voice-enroll", timeout=1) as r:
+                    assert r.status == 200
+                    assert json.loads(r.read())["minVoicedSeconds"] == 15.0
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+    finally:
+        stop.set()
+        th.join(timeout=2.0)
+        fake.close()

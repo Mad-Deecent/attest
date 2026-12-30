@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,7 +26,14 @@ func main() {
 	listen := flag.String("listen", "", "address to listen on (default :8420)")
 	data := flag.String("data", "", "file attest keeps its state in (default without a config file: attest/attest.json under the user's state directory)")
 	reset := flag.Bool("reset-setup", false, "return to first-run setup and print a new setup code, for an operator locked out of settings")
+	initTokensDir := flag.String("init-bundled-tokens", "", "create random voice.token and face.token files (0600) in dir if missing, then exit")
 	flag.Parse()
+	if *initTokensDir != "" {
+		if err := initBundledTokens(*initTokensDir); err != nil {
+			log.Fatalf("init bundled tokens: %v", err)
+		}
+		return
+	}
 	explicit := false
 	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
 
@@ -76,6 +87,42 @@ func main() {
 	if v := os.Getenv("ATTEST_ENROLL_VOICE_PRODUCER"); v != "" && cfg.Enroll.VoiceProducer == "" {
 		cfg.Enroll.VoiceProducer = v
 	}
+	if v := os.Getenv("ATTEST_ENROLL_FACE_URL"); v != "" && cfg.Enroll.FaceURL == "" {
+		cfg.Enroll.FaceURL = v
+	}
+	if v := os.Getenv("ATTEST_ENROLL_FACE_PRODUCER"); v != "" && cfg.Enroll.FaceProducer == "" {
+		cfg.Enroll.FaceProducer = v
+	}
+	if v := os.Getenv("ATTEST_BUNDLED_FACE_TRIGGER_URL"); v != "" {
+		cfg.BundledFaceTriggerURL = v
+	}
+	if tf := os.Getenv("ATTEST_BUNDLED_VOICE_TOKEN_FILE"); tf != "" {
+		tok, err := readTrimmedSecretFile(tf)
+		if err != nil {
+			log.Fatalf("read ATTEST_BUNDLED_VOICE_TOKEN_FILE: %v", err)
+		}
+		if cfg.Tokens == nil {
+			cfg.Tokens = map[string]server.Principal{}
+		}
+		cfg.Tokens[tok] = server.Principal{Kind: server.KindProducer, ID: "bundled-voice"}
+		if cfg.Enroll.VoiceProducer == "" {
+			cfg.Enroll.VoiceProducer = "bundled-voice"
+		}
+	}
+	if tf := os.Getenv("ATTEST_BUNDLED_FACE_TOKEN_FILE"); tf != "" {
+		tok, err := readTrimmedSecretFile(tf)
+		if err != nil {
+			log.Fatalf("read ATTEST_BUNDLED_FACE_TOKEN_FILE: %v", err)
+		}
+		if cfg.Tokens == nil {
+			cfg.Tokens = map[string]server.Principal{}
+		}
+		cfg.Tokens[tok] = server.Principal{Kind: server.KindProducer, ID: "bundled-face"}
+		if cfg.Enroll.FaceProducer == "" {
+			cfg.Enroll.FaceProducer = "bundled-face"
+		}
+		cfg.BundledFaceTriggerToken = tok
+	}
 	if rawInterval := os.Getenv("ATTEST_DISCOVERY_INTERVAL"); rawInterval != "" {
 		d, err := time.ParseDuration(rawInterval)
 		if err != nil || d <= 0 {
@@ -107,4 +154,41 @@ func stateDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".local", "state", "attest"), nil
+}
+
+func readTrimmedSecretFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return tok, nil
+}
+
+func initBundledTokens(dir string) error {
+	// Do not chmod the mounted emptyDir root (fsGroup owns group, not owner, under non-root UID 65532).
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{"voice.token", "face.token"} {
+		path := filepath.Join(dir, name)
+		if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+			continue
+		}
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return err
+		}
+		data := []byte(hex.EncodeToString(b) + "\n")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			return err
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

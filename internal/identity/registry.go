@@ -21,8 +21,11 @@ type Identity struct {
 	// VoiceEnrolledAt is when a voice producer last enrolled this identity.
 	// The recording itself never reaches attest.
 	VoiceEnrolledAt *time.Time `json:"voiceEnrolledAt,omitempty"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	// FaceEnrolledAt is when a face producer last enrolled this identity.
+	// The image itself never reaches attest.
+	FaceEnrolledAt *time.Time `json:"faceEnrolledAt,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
 // Provider names an account at an identity provider. It is a link, never a key.
@@ -113,6 +116,36 @@ func (r *Registry) SetVoiceEnrolledAt(id string, at *time.Time, now time.Time) (
 	}
 	prev = ident.VoiceEnrolledAt
 	ident.VoiceEnrolledAt = at
+	ident.UpdatedAt = now
+	r.ids[id] = ident
+	return prev, true
+}
+
+// MarkFaceEnrolled records that a face producer enrolled the identity.
+func (r *Registry) MarkFaceEnrolled(id string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ident, ok := r.ids[id]
+	if !ok {
+		return false
+	}
+	ident.FaceEnrolledAt = &now
+	ident.UpdatedAt = now
+	r.ids[id] = ident
+	return true
+}
+
+// SetFaceEnrolledAt replaces when the identity's face was enrolled; nil says
+// it has no face on record. Returns the previous value so failed saves revert.
+func (r *Registry) SetFaceEnrolledAt(id string, at *time.Time, now time.Time) (prev *time.Time, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ident, ok := r.ids[id]
+	if !ok {
+		return nil, false
+	}
+	prev = ident.FaceEnrolledAt
+	ident.FaceEnrolledAt = at
 	ident.UpdatedAt = now
 	r.ids[id] = ident
 	return prev, true

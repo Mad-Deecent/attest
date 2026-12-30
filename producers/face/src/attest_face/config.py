@@ -20,8 +20,13 @@ DEFAULT_CALIBRATION = "demo-sface-v1"
 class Config:
     attest_url: str = "http://localhost:8420"
     token: str = ""
+    token_file: str = ""
+    token_env: str = ""
     oidc: dict[str, Any] = field(default_factory=dict)
     trigger_token: str = ""
+    trigger_token_file: str = ""
+    trigger_token_env: str = ""
+    trigger_loopback_only: bool = False
     ttl_seconds: float = 30.0
     data_dir: str = "~/.local/share/attest-face"
     models_dir: str = "~/.cache/attest-face-models"
@@ -32,6 +37,10 @@ class Config:
     min_enroll_face_px: float = 64.0
     listen: str = "127.0.0.1:8432"
     cameras: dict[str, CameraTarget] = field(default_factory=dict)
+    sync_cameras: bool = False
+    sync_interval_seconds: float = 30.0
+    cors_origin: str = ""
+    max_enroll_body_bytes: int = 10 * 1024 * 1024
 
     @staticmethod
     def load(path: str | Path | None) -> "Config":
@@ -39,6 +48,7 @@ class Config:
             return Config()
         d = json.loads(Path(path).expanduser().read_text())
         a = d.get("attest", {})
+        enroll = d.get("enroll", {})
         base = Config()
 
         cameras: dict[str, CameraTarget] = {}
@@ -57,14 +67,21 @@ class Config:
             )
 
         trigger_token = str(d.get("triggerToken", ""))
-        if not trigger_token and d.get("triggerTokenEnv"):
-            trigger_token = os.environ.get(str(d["triggerTokenEnv"]), "")
+        trigger_token_file = str(d.get("triggerTokenFile", ""))
+        trigger_token_env = str(d.get("triggerTokenEnv", ""))
+        if not trigger_token and (trigger_token_file or trigger_token_env):
+            trigger_token = read_secret(trigger_token_file, trigger_token_env)
 
         return Config(
             attest_url=a.get("url", base.attest_url),
             token=a.get("token", ""),
+            token_file=str(a.get("tokenFile", "")),
+            token_env=str(a.get("tokenEnv", "")),
             oidc=a.get("oidc", {}),
             trigger_token=trigger_token,
+            trigger_token_file=trigger_token_file,
+            trigger_token_env=trigger_token_env,
+            trigger_loopback_only=bool(d.get("triggerLoopbackOnly", base.trigger_loopback_only)),
             ttl_seconds=float(d.get("ttlSeconds", base.ttl_seconds)),
             data_dir=d.get("dataDir", base.data_dir),
             models_dir=d.get("modelsDir", base.models_dir),
@@ -75,6 +92,10 @@ class Config:
             min_enroll_face_px=float(d.get("minEnrollFacePx", base.min_enroll_face_px)),
             listen=str(d.get("listen", base.listen)),
             cameras=cameras,
+            sync_cameras=bool(d.get("syncCameras", base.sync_cameras)),
+            sync_interval_seconds=float(d.get("syncIntervalSeconds", base.sync_interval_seconds)),
+            cors_origin=str(enroll.get("corsOrigin", "")),
+            max_enroll_body_bytes=int(enroll.get("maxBodyBytes", base.max_enroll_body_bytes)),
         )
 
     def load_calibration(self) -> calibration.Calibration:
@@ -88,9 +109,11 @@ class Config:
             o = self.oidc
             secret = read_secret(o.get("secretFile", ""), o.get("secretEnv", ""))
             return ClientCredentials(o["issuer"], o["clientId"], secret, scope=o.get("scope", ""), audience=o.get("audience", ""))
+        if self.token_file or self.token_env:
+            return StaticToken(read_secret(self.token_file, self.token_env))
         if self.token:
             return StaticToken(self.token)
-        raise ValueError("config: attest.token or attest.oidc is required")
+        raise ValueError("config: attest.token, attest.tokenFile, attest.tokenEnv, or attest.oidc is required")
 
     def attest(self) -> Attest:
         return Attest(self.attest_url, self.credentials())

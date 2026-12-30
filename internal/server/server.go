@@ -145,6 +145,10 @@ type Config struct {
 	DiscoveryInterval time.Duration `json:"-"`
 	// StreamBackoff controls the initial reconnect delay for supervised StreamWatchers (default 1s).
 	StreamBackoff time.Duration `json:"-"`
+	// BundledFaceTriggerURL and BundledFaceTriggerToken wire automatic
+	// event-triggered POST /trigger calls to a co-located attest-face sidecar.
+	BundledFaceTriggerURL   string `json:"-"`
+	BundledFaceTriggerToken string `json:"-"`
 }
 
 type Server struct {
@@ -160,6 +164,7 @@ type Server struct {
 	discoveryInterval time.Duration
 	streams           *streamManager
 	voiceCache        *voiceStreamCache
+	faceTrigger       *faceTriggerClient
 	dirTracker        *directoryTracker
 	secrets           *secretbox.Box
 	rbac              *decision.RBAC
@@ -242,6 +247,7 @@ func New(cfg Config, now func() time.Time) (*Server, error) {
 		discovery:         integration.NewDiscoveryTracker(),
 		discoveryInterval: discInterval,
 		voiceCache:        newVoiceStreamCache(),
+		faceTrigger:       newFaceTriggerClient(cfg.BundledFaceTriggerURL, cfg.BundledFaceTriggerToken, now),
 		dirTracker:        newDirectoryTracker(),
 		secrets:           box,
 		rbac:              decision.NewRBAC(seedRoles),
@@ -306,7 +312,10 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/enrollment-tickets/redeem", s.as(KindProducer, s.redeemTicket))
 	mux.HandleFunc("POST /v1/voice-deletion-tickets/redeem", s.as(KindProducer, s.redeemDeletionTicket))
+	mux.HandleFunc("POST /v1/face-enrollment-tickets/redeem", s.as(KindProducer, s.redeemFaceTicket))
+	mux.HandleFunc("POST /v1/face-deletion-tickets/redeem", s.as(KindProducer, s.redeemFaceDeletionTicket))
 	mux.HandleFunc("GET /v1/producers/voice/streams", s.as(KindProducer, s.listVoiceStreams))
+	mux.HandleFunc("GET /v1/producers/face/cameras", s.as(KindProducer, s.listFaceCameras))
 
 	s.enrollRoutes(mux)
 
