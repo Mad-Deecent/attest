@@ -341,6 +341,65 @@ def test_evicted_transferred_crop_target_cleanup_and_no_resurrection(tmp_path: P
     assert blobs.get(f"D/{d_ref}.jpg") is None
 
 
+def test_pending_delete_blocks_merge_eviction_transfers_and_staged_crash_cleans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    orig_delete = blobs.delete
+    orig_prefix = blobs.delete_prefix
+    orig_write = store._write
+
+    # 1. Failed deletion on A blocks merging A -> B (so retrying delete(A) can never wipe B's live crop).
+    a_ref, _, _ = store.add_sample("G", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert a_ref
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("del key fail")))
+    monkeypatch.setattr(blobs, "delete_prefix", lambda p: (_ for _ in ()).throw(OSError("del prefix fail")))
+    with pytest.raises(OSError):
+        store.delete("G", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    monkeypatch.setattr(blobs, "delete_prefix", orig_prefix)
+    with pytest.raises(ValueError, match="unfinished deletion"):
+        store.merge("G", "H", blob_store=blobs)
+    assert Store(tmp_path).delete("G", blob_store=blobs) is True
+
+    # 2. Failed unlink during replacement under I transfers pending eviction ownership to J on merge I -> J.
+    i_ref, _, _ = store.add_sample("I", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert i_ref
+    monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("evict fail")))
+    store.add_sample("I", v1, "m", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
+    assert blobs.get(f"I/{i_ref}.jpg") is not None
+    store.merge("I", "J", blob_store=blobs)
+    with pytest.raises(OSError, match="evict fail"):
+        Store(tmp_path).delete("J", blob_store=blobs)
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    assert Store(tmp_path).delete("J", blob_store=blobs) is True
+    assert blobs.get(f"I/{i_ref}.jpg") is None
+
+    # 3. Abrupt termination (no rollback runs) right after blob_store.put() in add_sample():
+    #    the staged blob key was already journaled under owner K, so merging K -> L and
+    #    deleting L removes the uncommitted JPEG.
+    k_ref, _, _ = store.add_sample("K", v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+    assert k_ref
+    write_calls = {"n": 0}
+    def _crash_on_second_write(d: dict[str, Any]) -> None:
+        write_calls["n"] += 1
+        if write_calls["n"] == 2:
+            raise BaseException("simulated SIGKILL")
+        orig_write(d)
+    monkeypatch.setattr(store, "_write", _crash_on_second_write)
+    with pytest.raises(BaseException, match="simulated SIGKILL"):
+        store.add_sample("K", v1, "m", crop_bytes=_jpeg_bytes(160, 160), blob_store=blobs, face_px=120, score=0.95)
+    monkeypatch.setattr(store, "_write", orig_write)
+    staged_entries = [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("reason") == "staged"]
+    assert len(staged_entries) == 1
+    staged_key = staged_entries[0]["value"]
+    assert blobs.get(staged_key) is not None
+    reopened = Store(tmp_path)
+    reopened.merge("K", "L", blob_store=blobs)
+    assert reopened.delete("L", blob_store=blobs) is True
+    assert blobs.get(staged_key) is None
+
+
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")

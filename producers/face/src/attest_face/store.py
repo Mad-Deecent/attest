@@ -283,6 +283,12 @@ class Store:
             existing.add(("prefix", prefix))
             meta["pendingDeletes"].append({"kind": "prefix", "value": prefix, "owner": owner, "reason": reason})
 
+    def _has_pending_delete(self, meta: dict[str, Any], identity: str) -> bool:
+        return any(
+            p.get("owner") == identity and p.get("reason") == "delete"
+            for p in meta["pendingDeletes"]
+        )
+
     def put(self, identity: str, embedding: np.ndarray, model: str, sample_count: int = 1, *, status: str = "known") -> None:
         _check_identity_id(identity)
         vec = _unit(embedding)
@@ -381,8 +387,17 @@ class Store:
                 if save_crop:
                     ref_id = uuid.uuid4().hex[:16]
                     blob_key = f"{identity}/{ref_id}.jpg"
+                    # Journal the new blob key BEFORE writing bytes so abrupt
+                    # termination (SIGKILL) between put() and commit can never
+                    # leave an untracked/orphaned JPEG on disk.
+                    self._enqueue_pending(meta, [blob_key], owner=identity, reason="staged")
+                    self._write(self._compose(prints, meta))
                     blob_store.put(blob_key, crop_bytes)
                     written_key = blob_key
+                    meta["pendingDeletes"] = [
+                        p for p in meta["pendingDeletes"]
+                        if not (p.get("kind") == "key" and p.get("value") == blob_key and p.get("reason") == "staged")
+                    ]
                     new_ref = CropRef(
                         ref_id=ref_id,
                         embedding=vec,
@@ -417,7 +432,7 @@ class Store:
                 "refs": [r.to_json() for r in refs],
             }
             if blob_store is not None and to_delete:
-                self._enqueue_pending(meta, to_delete, owner=identity)
+                self._enqueue_pending(meta, to_delete, owner=identity, reason="evict")
             try:
                 self._write(self._compose(prints, meta))
             except Exception:
@@ -482,6 +497,8 @@ class Store:
 
             if target_id in merges:
                 raise ValueError(f"target {target_id!r} was already merged and cannot receive merges")
+            if self._has_pending_delete(meta, source_id) or self._has_pending_delete(meta, target_id):
+                raise ValueError("cannot merge an identity with an unfinished deletion")
 
             src_raw = prints.get(source_id)
             if src_raw is None:
@@ -527,8 +544,13 @@ class Store:
             total = len(kept)
 
             evict_keys = [k for k in to_delete if k and k not in kept_keys]
+            # Transfer ownership of any pending evictions/staged blobs from source to target
+            # atomically so delete(target) cleans them up even if source was retired first.
+            for p in meta["pendingDeletes"]:
+                if p.get("owner") == source_id and p.get("reason") in ("evict", "staged"):
+                    p["owner"] = target_id
             if blob_store is not None and evict_keys:
-                self._enqueue_pending(meta, evict_keys, owner=target_id)
+                self._enqueue_pending(meta, evict_keys, owner=target_id, reason="evict")
             merges[source_id] = {
                 "targetId": target_id,
                 "primaryRef": primary.ref_id if primary else "",
