@@ -425,6 +425,37 @@ def test_pending_delete_blocks_merge_eviction_transfers_and_staged_crash_cleans(
         assert blobs.get(u_key) is None
         assert [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("value") == u_key] == []
 
+    # 5. Failed unlink during missing-source merge preserves source ownership so
+    #    delete(source), retry merge(source, same_target), and merge(source, other_target)
+    #    all recover cleanly once the backend returns.
+    for recovery in ("delete_source", "retry_same_target", "alternate_target"):
+        src_f = f"KF_{recovery}"
+        tgt_f = f"LF_{recovery}"
+        write_calls["n"] = 0
+        monkeypatch.setattr(store, "_write", _crash_on_second_write)
+        with pytest.raises(BaseException, match="simulated SIGKILL"):
+            store.add_sample(src_f, v1, "m", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=60, score=0.8)
+        monkeypatch.setattr(store, "_write", orig_write)
+        f_staged = [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("owner") == src_f and p.get("reason") == "staged"]
+        assert len(f_staged) == 1
+        f_key = f_staged[0]["value"]
+        monkeypatch.setattr(blobs, "delete", lambda k: (_ for _ in ()).throw(OSError("unlink fail")))
+        with pytest.raises(OSError, match="unlink fail"):
+            Store(tmp_path).merge(src_f, tgt_f, blob_store=blobs)
+        monkeypatch.setattr(blobs, "delete", orig_delete)
+        # Ownership stays on src_f until unlink actually succeeds.
+        assert any(p.get("owner") == src_f and p.get("value") == f_key for p in json.loads(store.path.read_text())["pendingDeletes"])
+        assert blobs.get(f_key) is not None
+        reopened_f = Store(tmp_path)
+        if recovery == "delete_source":
+            assert reopened_f.delete(src_f, blob_store=blobs) is True
+        elif recovery == "retry_same_target":
+            assert reopened_f.merge(src_f, tgt_f, blob_store=blobs) is None
+        else:
+            assert reopened_f.merge(src_f, f"ALT_{recovery}", blob_store=blobs) is None
+        assert blobs.get(f_key) is None
+        assert [p for p in json.loads(store.path.read_text())["pendingDeletes"] if p.get("value") == f_key] == []
+
 
 def test_abandoned_tmp_recovery_and_delete_intent_before_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = Store(tmp_path)

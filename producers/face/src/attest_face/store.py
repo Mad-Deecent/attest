@@ -553,31 +553,29 @@ class Store:
 
             src_raw = prints.get(source_id)
             if src_raw is None:
-                # An abrupt crash during a first-sample write can leave
-                # owner=source_id staged/evict entries with no committed
-                # faceprint. Transfer ownership to target_id atomically (and
-                # drain immediately when a backend is supplied) so merging and
-                # later deleting target_id can never strand those JPEGs.
-                transferred = False
-                moved_vals: set[str] = set()
-                for p in meta["pendingDeletes"]:
-                    if p.get("owner") == source_id and p.get("reason") in ("evict", "staged"):
-                        p["owner"] = target_id
-                        transferred = True
-                        if p.get("value"):
-                            moved_vals.add(str(p["value"]))
-                if transferred:
-                    self._write(self._compose(prints, meta))
-                    if blob_store is not None and moved_vals:
-                        matched, err = self._drain_pending_for(
-                            blob_store,
-                            meta,
-                            lambda p: p.get("owner") == target_id and p.get("value") in moved_vals and p.get("reason") in ("evict", "staged"),
-                        )
-                        if matched:
-                            self._write(self._compose(prints, meta))
-                        if err is not None:
-                            raise err
+                if blob_store is not None:
+                    # Drain under original source ownership before returning None
+                    # so a failed unlink preserves retryability via delete(source)
+                    # or merge(source, any_target).
+                    matched, err = self._drain_pending_for(
+                        blob_store,
+                        meta,
+                        lambda p: p.get("owner") == source_id and p.get("reason") in ("evict", "staged"),
+                    )
+                    if matched:
+                        self._write(self._compose(prints, meta))
+                    if err is not None:
+                        raise err
+                else:
+                    # Backend-free merge: atomically transfer ownership to target_id
+                    # so deleting target_id can never strand those JPEGs.
+                    transferred = False
+                    for p in meta["pendingDeletes"]:
+                        if p.get("owner") == source_id and p.get("reason") in ("evict", "staged"):
+                            p["owner"] = target_id
+                            transferred = True
+                    if transferred:
+                        self._write(self._compose(prints, meta))
                 return None
 
             src = _decode_print(source_id, src_raw)
