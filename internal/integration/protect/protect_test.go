@@ -29,6 +29,7 @@ func TestNormalizeHost(t *testing.T) {
 		"http://127.0.0.1:9000",
 		"ftp://nvr.local",
 		"https://:8443",
+		"https://nvr.local:",
 		"https://nvr.local:99999",
 		"https://user:pass@nvr.local",
 		"https://nvr.local/proxy",

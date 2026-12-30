@@ -443,3 +443,105 @@ func TestIntegrationEncryptionProbeSyncAndAutoDiscovery(t *testing.T) {
 		"allowSelfSignedTls": false,
 	}, http.StatusConflict, nil)
 }
+
+type blockingConnector struct {
+	kind    string
+	entered chan struct{}
+	release chan struct{}
+	err     error
+	devices []integration.Device
+}
+
+func (b *blockingConnector) Kind() string { return b.kind }
+func (b *blockingConnector) Test(context.Context, integration.ConnectionConfig) (integration.ProbeResult, error) {
+	return integration.ProbeResult{Controller: "Blocking", Version: "1.0"}, b.err
+}
+func (b *blockingConnector) Discover(context.Context, integration.ConnectionConfig) (integration.DiscoverySnapshot, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	if b.err != nil {
+		return integration.DiscoverySnapshot{}, b.err
+	}
+	return integration.DiscoverySnapshot{
+		ProbedAt: time.Date(2026, 12, 30, 7, 0, 0, 0, time.UTC),
+		Probe:    integration.ProbeResult{Controller: "Blocking", Version: "1.0"},
+		Devices:  b.devices,
+	}, nil
+}
+
+func TestStaleDiscoveryIgnoredAfterRecreate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"stale_snapshot", nil},
+		{"stale_error", statusError{http.StatusBadGateway, "stale upstream error"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 30, 6, 30, 0, 0, time.UTC)
+			srv, err := New(Config{
+				Tokens:     map[string]Principal{"admin-tok": {Kind: KindAdmin, ID: "admin"}},
+				Data:       filepath.Join(t.TempDir(), "attest.json"),
+				SecretsKey: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+				Fusion:     perception.DefaultConfig(),
+			}, func() time.Time { return now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			bc := &blockingConnector{
+				kind:    integration.KindUniFiProtect,
+				entered: make(chan struct{}, 1),
+				release: make(chan struct{}),
+				err:     tc.err,
+				devices: []integration.Device{{ID: "stale-cam", Name: "Stale", Category: integration.CategoryCamera, State: "online", Zone: "stale"}},
+			}
+			srv.connectors.Register(bc)
+			h := srv.Handler()
+			do := func(method, path string, body any, want int) {
+				t.Helper()
+				var buf bytes.Buffer
+				if body != nil {
+					_ = json.NewEncoder(&buf).Encode(body)
+				}
+				req := httptest.NewRequest(method, path, &buf)
+				req.Header.Set("Authorization", "Bearer admin-tok")
+				if body != nil {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != want {
+					t.Fatalf("%s %s: got %d want %d: %s", method, path, rec.Code, want, rec.Body.String())
+				}
+			}
+
+			do("POST", "/v1/integrations", map[string]any{
+				"id": "p", "name": "Old", "kind": "unifi-protect", "host": "nvr1.example.local", "apiKey": "k1",
+			}, http.StatusCreated)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.RunDiscoveryOnce(context.Background())
+			}()
+			<-bc.entered
+
+			// Delete and recreate with the same ID while discovery is in flight.
+			do("DELETE", "/v1/integrations/p", nil, http.StatusNoContent)
+			now = now.Add(time.Minute)
+			do("POST", "/v1/integrations", map[string]any{
+				"id": "p", "name": "New", "kind": "unifi-protect", "host": "nvr2.example.local", "apiKey": "k2",
+			}, http.StatusCreated)
+
+			close(bc.release)
+			<-done
+
+			if st := srv.discovery.Status("p"); st != nil {
+				t.Fatalf("expected nil discovery status for replacement integration, got %+v", st)
+			}
+		})
+	}
+}

@@ -59,6 +59,9 @@ func normalizeHost(raw string) (*url.URL, error) {
 	if strings.TrimSpace(u.Hostname()) == "" {
 		return nil, errors.New("protect host must include a hostname")
 	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("protect host port must be between 1 and 65535")
+	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {

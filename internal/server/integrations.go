@@ -523,11 +523,11 @@ func (s *Server) discoverIntegration(w http.ResponseWriter, r *http.Request, _ P
 		AllowSelfSignedTLS: ig.AllowSelfSignedTLS,
 	})
 	if err != nil {
-		s.discovery.RecordError(ig.ID, s.now(), err.Error())
+		s.publishDiscoveryError(ig, s.now(), err.Error())
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	status := s.discovery.UpdateSnapshot(ig, snap)
+	status, _ := s.publishDiscoverySnapshot(ig, snap)
 	annotated := integration.AnnotateDeviceStatus(ig, snap.Devices)
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusOK, map[string]any{
@@ -622,6 +622,37 @@ func (s *Server) StartDiscovery(ctx context.Context) {
 	}
 }
 
+func matchesDiscoveryIdentity(cur, orig integration.Integration) bool {
+	return cur.CreatedAt.Equal(orig.CreatedAt) &&
+		cur.Host == orig.Host &&
+		cur.Kind == orig.Kind &&
+		cur.AllowSelfSignedTLS == orig.AllowSelfSignedTLS &&
+		cur.APIKeyEncrypted == orig.APIKeyEncrypted
+}
+
+func (s *Server) publishDiscoverySnapshot(orig integration.Integration, snap integration.DiscoverySnapshot) (integration.DiscoveryStatus, bool) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	curList := s.cur().settings.Integrations
+	idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == orig.ID })
+	if idx < 0 || !matchesDiscoveryIdentity(curList[idx], orig) {
+		return integration.DiscoveryStatus{}, false
+	}
+	return s.discovery.UpdateSnapshot(curList[idx], snap), true
+}
+
+func (s *Server) publishDiscoveryError(orig integration.Integration, at time.Time, errMsg string) bool {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	curList := s.cur().settings.Integrations
+	idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == orig.ID })
+	if idx < 0 || !matchesDiscoveryIdentity(curList[idx], orig) {
+		return false
+	}
+	s.discovery.RecordError(orig.ID, at, errMsg)
+	return true
+}
+
 // RunDiscoveryOnce executes one discovery pass across all eligible integrations.
 func (s *Server) RunDiscoveryOnce(ctx context.Context) {
 	if s.secrets == nil {
@@ -641,7 +672,7 @@ func (s *Server) RunDiscoveryOnce(ctx context.Context) {
 		}
 		apiKey, err := s.openAPIKey(ig)
 		if err != nil {
-			s.discovery.RecordError(ig.ID, s.now(), "stored API key could not be decrypted")
+			s.publishDiscoveryError(ig, s.now(), "stored API key could not be decrypted")
 			continue
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -652,21 +683,10 @@ func (s *Server) RunDiscoveryOnce(ctx context.Context) {
 		})
 		cancel()
 		if err != nil {
-			s.discovery.RecordError(ig.ID, s.now(), err.Error())
+			s.publishDiscoveryError(ig, s.now(), err.Error())
 			continue
 		}
-		// Re-read current integration and ensure it wasn't deleted, recreated, or reconfigured mid-probe.
-		curList := s.cur().settings.Integrations
-		if idx := slices.IndexFunc(curList, func(x integration.Integration) bool { return x.ID == ig.ID }); idx >= 0 {
-			cur := curList[idx]
-			if cur.CreatedAt.Equal(ig.CreatedAt) &&
-				cur.Host == ig.Host &&
-				cur.Kind == ig.Kind &&
-				cur.AllowSelfSignedTLS == ig.AllowSelfSignedTLS &&
-				cur.APIKeyEncrypted == ig.APIKeyEncrypted {
-				s.discovery.UpdateSnapshot(cur, snap)
-			}
-		}
+		s.publishDiscoverySnapshot(ig, snap)
 	}
 }
 
