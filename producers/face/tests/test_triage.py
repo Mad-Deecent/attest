@@ -199,12 +199,12 @@ def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, 
     def _fail_prefix(prefix: str) -> int:
         raise OSError("temp rmdir error")
 
-    # Inject delete() failure: raises, records pending cleanup inside faceprints.json, keeps metadata intact.
+    # Inject delete() failure: raises, records pending cleanup in v2 envelope, keeps metadata intact.
     monkeypatch.setattr(blobs, "delete", _fail_delete)
     with pytest.raises(OSError, match="temp unlink error"):
         store.delete("del-1", blob_store=blobs)
     assert store.get("del-1") is not None
-    assert json.loads(store.path.read_text())["__meta__"]["pendingDeletes"]
+    assert json.loads(store.path.read_text())["pendingDeletes"]
 
     # Restore delete(), inject delete_prefix() failure: still raises and retryable.
     monkeypatch.setattr(blobs, "delete", orig_delete)
@@ -218,62 +218,83 @@ def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, 
     assert store.delete("del-1", blob_store=blobs) is True
     assert store.get("del-1") is None
     assert blobs.get(f"del-1/{ref_id}.jpg") is None
-    assert "__meta__" not in json.loads(store.path.read_text())
+    env = json.loads(store.path.read_text())
+    assert env["_v"] == 2 and env["pendingDeletes"] == []
 
 
-def test_merge_crash_boundaries_evicted_cleanup_and_lost_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_merge_zero_copy_crash_boundaries_delete_drain_and_reserved_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")
     v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # Reserved metadata keys are rejected across all identity-writing paths.
+    for bad in ("__meta__", "_v", "prints", "merges", "pendingDeletes"):
+        with pytest.raises(ValueError, match="reserved"):
+            store.put(bad, v1, "test-model")
+        with pytest.raises(ValueError, match="reserved"):
+            store.merge("src-m", bad, blob_store=blobs)
+        with pytest.raises(ValueError, match="reserved"):
+            store.delete(bad, blob_store=blobs)
+
     src_ref, _, _ = store.add_sample("src-m", v1, "test-model", status="unrecognized", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
     # Target uses an incompatible model so its old crop MUST be evicted and cleaned up on merge.
     tgt_ref, _, _ = store.add_sample("tgt-orig", v1, "old-model", status="known", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=80, score=0.9)
     assert src_ref and tgt_ref
 
-    # Boundary 1: Crash before atomic faceprints.json write -> source untouched, no merge record.
+    # Zero-copy merge writes NO blobs before atomic commit (even abrupt SIGKILL cannot orphan copied crops).
+    put_calls: list[str] = []
+    orig_put = blobs.put
+    monkeypatch.setattr(blobs, "put", lambda k, d: (put_calls.append(k), orig_put(k, d))[1])
+
+    # Boundary 1: Crash before atomic faceprints.json write -> zero blob writes, source untouched.
     orig_write = store._write
     monkeypatch.setattr(store, "_write", lambda d: (_ for _ in ()).throw(OSError("crash before commit")))
     with pytest.raises(OSError, match="crash before commit"):
         store.merge("src-m", "tgt-orig", blob_store=blobs)
+    assert put_calls == []
     reopened1 = Store(tmp_path)
     assert reopened1.get("src-m") is not None
     assert blobs.get(f"src-m/{src_ref}.jpg") is not None
-    assert "__meta__" not in json.loads(store.path.read_text())
+    assert json.loads(store.path.read_text())["merges"] == {}
 
-    # Boundary 2: Crash right after metadata commit (before cleanup completes) -> evicted target AND source crop both cleaned on retry.
+    # Boundary 2: Crash right after metadata commit (before evicted target cleanup completes).
     def _fail_delete(key: str) -> bool:
         raise OSError("delete boom")
 
-    def _fail_prefix(prefix: str) -> int:
-        raise OSError("prefix boom")
-
     monkeypatch.setattr(store, "_write", orig_write)
     monkeypatch.setattr(blobs, "delete", _fail_delete)
-    monkeypatch.setattr(blobs, "delete_prefix", _fail_prefix)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="delete boom"):
         store.merge("src-m", "tgt-orig", blob_store=blobs)
-    assert blobs.get(f"src-m/{src_ref}.jpg") is not None
+    assert put_calls == []
     assert blobs.get(f"tgt-orig/{tgt_ref}.jpg") is not None
+    assert blobs.get(f"src-m/{src_ref}.jpg") is not None
 
-    # Reopen fresh Store + fresh BlobStore (simulating restart with cleanup recovered).
+    # Deleting source while merge cleanup is still pending drains it (propagating errors, never returning False!).
     reopened2 = Store(tmp_path)
-    fresh_blobs = LocalDiskBlobStore(tmp_path / "refs")
+    with pytest.raises(OSError, match="delete boom"):
+        reopened2.delete("src-m", blob_store=blobs)
 
-    # Conflicting destination raises ValueError instead of returning None.
+    # Fresh BlobStore (cleanup recovered): conflicting merge rejected; same-target replays and cleans evicted target crop.
+    fresh_blobs = LocalDiskBlobStore(tmp_path / "refs")
     with pytest.raises(ValueError, match="already merged into a different target"):
         reopened2.merge("src-m", "tgt-other", blob_store=fresh_blobs)
 
-    # Same-target retry drains BOTH source prefix and evicted target crop, returning original result.
     assert reopened2.merge("src-m", "tgt-orig", blob_store=fresh_blobs) == (src_ref, 1)
-    assert fresh_blobs.get(f"src-m/{src_ref}.jpg") is None
     assert fresh_blobs.get(f"tgt-orig/{tgt_ref}.jpg") is None
-    assert fresh_blobs.get(f"tgt-orig/{src_ref}.jpg") is not None
+    # Transferred immutable crop remains readable via target's ref.
+    tgt_refs = reopened2.list_refs("tgt-orig") or []
+    assert len(tgt_refs) == 1 and tgt_refs[0].ref_id == src_ref
+    assert fresh_blobs.get(tgt_refs[0].blob_key) is not None
 
-    # Boundary 3: Lost success response AFTER cleanup finished -> same-target replays idempotently, conflicting target still rejected!
+    # Boundary 3: Lost success response AFTER cleanup finished -> idempotent replay & conflict rejection.
     reopened3 = Store(tmp_path)
     assert reopened3.merge("src-m", "tgt-orig", blob_store=fresh_blobs) == (src_ref, 1)
     with pytest.raises(ValueError, match="already merged into a different target"):
         reopened3.merge("src-m", "tgt-other", blob_store=fresh_blobs)
+
+    # Deleting target removes its transferred immutable crop too.
+    assert reopened3.delete("tgt-orig", blob_store=fresh_blobs) is True
+    assert fresh_blobs.get(tgt_refs[0].blob_key) is None
 
 
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:

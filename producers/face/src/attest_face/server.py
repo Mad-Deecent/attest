@@ -32,6 +32,11 @@ MAX_TRIGGER_BODY = 64 * 1024
 ENROLL_PATHS = ("/enroll", "/face-enroll")
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_RESERVED_IDS = frozenset({"__meta__", "_v", "prints", "merges", "pendingDeletes"})
+
+
+def _valid_id(val: str) -> bool:
+    return bool(val) and val not in _RESERVED_IDS and bool(_SAFE_ID_RE.match(val))
 
 
 class TriggerService:
@@ -217,7 +222,7 @@ class TriggerService:
         return 200, res.to_json()
 
     def handle_admin_get_crop(self, identity_id: str, ref_id: str = "") -> tuple[int, bytes | dict[str, Any]]:
-        if not _SAFE_ID_RE.match(identity_id) or (ref_id and not _SAFE_ID_RE.match(ref_id)):
+        if not _valid_id(identity_id) or (ref_id and not _SAFE_ID_RE.match(ref_id)):
             return 400, {"error": "invalid id"}
         if self.processor.blob_store is None:
             return 404, {"error": "crop storage is not enabled"}
@@ -233,7 +238,7 @@ class TriggerService:
         return 200, data
 
     def handle_admin_list_refs(self, identity_id: str) -> tuple[int, dict[str, Any]]:
-        if not _SAFE_ID_RE.match(identity_id):
+        if not _valid_id(identity_id):
             return 400, {"error": "invalid id"}
         refs = self.processor.store.list_refs(identity_id)
         if refs is None:
@@ -241,7 +246,7 @@ class TriggerService:
         return 200, {"refs": [r.to_meta() for r in refs]}
 
     def handle_admin_merge(self, source_id: str, target_id: str) -> tuple[int, dict[str, Any]]:
-        if not _SAFE_ID_RE.match(source_id) or not _SAFE_ID_RE.match(target_id) or source_id == target_id:
+        if not _valid_id(source_id) or not _valid_id(target_id) or source_id == target_id:
             return 400, {"error": "invalid sourceId or targetId"}
         try:
             with self._lock:
@@ -262,7 +267,7 @@ class TriggerService:
         return 200, {"primaryRef": primary_ref or "", "snapshotCount": total}
 
     def handle_admin_delete(self, identity_id: str) -> tuple[int, dict[str, Any]]:
-        if not _SAFE_ID_RE.match(identity_id):
+        if not _valid_id(identity_id):
             return 400, {"error": "invalid id"}
         try:
             with self._lock:
