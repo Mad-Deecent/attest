@@ -183,6 +183,45 @@ def test_merge_rolls_back_copied_blobs_on_write_failure(tmp_path: Path, monkeypa
     assert blobs.get(f"src-rb/{ref_id}.jpg") is not None
 
 
+def test_delete_and_prefix_failure_remain_retryable_until_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(tmp_path)
+    blobs = LocalDiskBlobStore(tmp_path / "refs")
+    v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    ref_id, _, _ = store.add_sample("del-1", v1, "test-model", status="unrecognized", crop_bytes=_jpeg_bytes(120, 120), blob_store=blobs, face_px=70, score=0.9)
+    assert ref_id
+
+    orig_delete = blobs.delete
+    orig_prefix = blobs.delete_prefix
+
+    def _fail_delete(key: str) -> bool:
+        raise OSError("temp unlink error")
+
+    def _fail_prefix(prefix: str) -> int:
+        raise OSError("temp rmdir error")
+
+    # Inject delete() failure: raises, records pending cleanup, and keeps metadata intact for retry.
+    monkeypatch.setattr(blobs, "delete", _fail_delete)
+    with pytest.raises(OSError, match="temp unlink error"):
+        store.delete("del-1", blob_store=blobs)
+    assert store.get("del-1") is not None
+    assert store.pending_path.exists()
+
+    # Restore delete(), inject delete_prefix() failure: still raises and retryable.
+    monkeypatch.setattr(blobs, "delete", orig_delete)
+    monkeypatch.setattr(blobs, "delete_prefix", _fail_prefix)
+    with pytest.raises(OSError, match="temp rmdir error"):
+        store.delete("del-1", blob_store=blobs)
+    assert store.get("del-1") is not None
+    assert store.pending_path.exists()
+
+    # Restore delete_prefix(): retry succeeds and leaves no pending cleanup or blobs.
+    monkeypatch.setattr(blobs, "delete_prefix", orig_prefix)
+    assert store.delete("del-1", blob_store=blobs) is True
+    assert store.get("del-1") is None
+    assert blobs.get(f"del-1/{ref_id}.jpg") is None
+    assert not store.pending_path.exists()
+
+
 def test_admin_http_endpoints_merge_crops_and_delete(tmp_path: Path) -> None:
     store = Store(tmp_path)
     blobs = LocalDiskBlobStore(tmp_path / "refs")

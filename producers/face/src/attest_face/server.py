@@ -243,25 +243,33 @@ class TriggerService:
     def handle_admin_merge(self, source_id: str, target_id: str) -> tuple[int, dict[str, Any]]:
         if not _SAFE_ID_RE.match(source_id) or not _SAFE_ID_RE.match(target_id) or source_id == target_id:
             return 400, {"error": "invalid sourceId or targetId"}
-        with self._lock:
-            res = self.processor.store.merge(
-                source_id,
-                target_id,
-                blob_store=self.processor.blob_store,
-                max_refs=self.processor.max_refs_per_identity,
-            )
+        try:
+            with self._lock:
+                res = self.processor.store.merge(
+                    source_id,
+                    target_id,
+                    blob_store=self.processor.blob_store,
+                    max_refs=self.processor.max_refs_per_identity,
+                )
+        except OSError as e:
+            log.error("merge failed for %s -> %s: %s", source_id, target_id, e)
+            return 500, {"error": "merge cleanup failed; retry to finish removing old crops"}
         if res is None:
-            return 404, {"error": "source identity not found"}
+            return 404, {"error": "source identity not found", "code": "identity_not_found"}
         primary_ref, total = res
         return 200, {"primaryRef": primary_ref or "", "snapshotCount": total}
 
     def handle_admin_delete(self, identity_id: str) -> tuple[int, dict[str, Any]]:
         if not _SAFE_ID_RE.match(identity_id):
             return 400, {"error": "invalid id"}
-        with self._lock:
-            deleted = self.processor.store.delete(identity_id, blob_store=self.processor.blob_store)
+        try:
+            with self._lock:
+                deleted = self.processor.store.delete(identity_id, blob_store=self.processor.blob_store)
+        except OSError as e:
+            log.error("delete failed for %s: %s", identity_id, e)
+            return 500, {"error": "could not remove stored crops; retry deletion"}
         if not deleted:
-            return 404, {"error": "identity not found"}
+            return 404, {"error": "identity not found", "code": "identity_not_found"}
         return 200, {"deleted": True}
 
 

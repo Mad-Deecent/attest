@@ -281,6 +281,16 @@ func (c *faceAdminClient) do(ctx context.Context, method, path string, body any)
 	return c.client.Do(req)
 }
 
+func isConfirmedIdentityNotFound(r io.Reader) bool {
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r, 4096)).Decode(&body); err != nil {
+		return false
+	}
+	return body.Code == "identity_not_found"
+}
+
 func (c *faceAdminClient) Merge(ctx context.Context, sourceID, targetID string) (string, int, int, error) {
 	resp, err := c.do(ctx, http.MethodPost, "/admin/identities/merge", map[string]string{
 		"sourceId": sourceID,
@@ -291,7 +301,10 @@ func (c *faceAdminClient) Merge(ctx context.Context, sourceID, targetID string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", 0, http.StatusNotFound, nil
+		if isConfirmedIdentityNotFound(resp.Body) {
+			return "", 0, http.StatusNotFound, nil
+		}
+		return "", 0, http.StatusBadGateway, errors.New("attest-face returned generic 404 without identity_not_found code")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, resp.StatusCode, fmt.Errorf("attest-face merge returned HTTP %d", resp.StatusCode)
@@ -312,7 +325,13 @@ func (c *faceAdminClient) Delete(ctx context.Context, id string) (int, error) {
 		return http.StatusBadGateway, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+	if resp.StatusCode == http.StatusNotFound {
+		if isConfirmedIdentityNotFound(resp.Body) {
+			return http.StatusNotFound, nil
+		}
+		return http.StatusBadGateway, errors.New("attest-face returned generic 404 without identity_not_found code")
+	}
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
 		return resp.StatusCode, nil
 	}
 	return resp.StatusCode, fmt.Errorf("attest-face delete returned HTTP %d", resp.StatusCode)

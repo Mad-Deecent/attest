@@ -74,6 +74,12 @@ func newFakeFaceSidecar(t *testing.T, token string) *fakeFaceSidecar {
 		f.lastDeleted = r.PathValue("id")
 		st := f.delStatus
 		f.mu.Unlock()
+		if st == http.StatusNotFound {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"identity not found","code":"identity_not_found"}`))
+			return
+		}
 		w.WriteHeader(st)
 	})
 	mux.HandleFunc("GET /admin/crops/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -330,14 +336,38 @@ func TestDurableUnknownsPromoteMergeAndRestart(t *testing.T) {
 		t.Fatalf("list snapshots: got %d", rec.Code)
 	}
 
-	// Delete fails closed on sidecar 500, succeeds on 404/200.
+	// Delete fails closed on generic 404 (no identity_not_found code) and 500.
+	face.mergeStatus = http.StatusNotFound
+	mSrc, _ := srv2.registry.CreateProfile(identity.ProfileInput{DisplayName: "Generic404Src"}, now)
+	mTgt, _ := srv2.registry.CreateProfile(identity.ProfileInput{DisplayName: "Generic404Tgt"}, now)
+	if rec := doJSONReq(t, h2, http.MethodPost, "/v1/identities/"+mSrc.ID+"/merge", "admin-tok", map[string]any{"targetId": mTgt.ID}); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on generic 404 from sidecar merge, got %d", rec.Code)
+	}
+	if !srv2.registry.Has(mSrc.ID) {
+		t.Fatalf("source must remain when sidecar merge returns generic 404")
+	}
+
+	// Delete fails closed on sidecar 500 and generic 404, succeeds on confirmed identity_not_found 404.
 	face.delStatus = http.StatusInternalServerError
 	if rec := doJSONReq(t, h2, http.MethodDelete, "/v1/identities/"+alex.ID, "admin-tok", nil); rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 when sidecar delete fails, got %d", rec.Code)
 	}
+	// Replace sidecar handler temporarily with generic 404 (no code field).
+	gen404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}))
+	defer gen404.Close()
+	prevAdmin := srv2.faceAdmin
+	srv2.faceAdmin = newFaceAdminClient(gen404.URL+"/trigger", face.token)
+	if rec := doJSONReq(t, h2, http.MethodDelete, "/v1/identities/"+alex.ID, "admin-tok", nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on generic 404 from sidecar delete, got %d", rec.Code)
+	}
+	srv2.faceAdmin = prevAdmin
+
 	face.delStatus = http.StatusNotFound
 	if rec := doJSONReq(t, h2, http.MethodDelete, "/v1/identities/"+alex.ID, "admin-tok", nil); rec.Code != http.StatusNoContent {
-		t.Fatalf("expected 204 when sidecar delete returns 404, got %d", rec.Code)
+		t.Fatalf("expected 204 when sidecar delete returns confirmed identity_not_found 404, got %d", rec.Code)
 	}
 	if face.lastDeleted != alex.ID {
 		t.Fatalf("expected sidecar delete for %s, got %s", alex.ID, face.lastDeleted)
@@ -440,6 +470,56 @@ func TestEnsureLocalRolesDoesNotMutateLiveSettingsOnFailedSave(t *testing.T) {
 	}
 	if _, exists := srv.cur().settings.Policy.Roles["unpersisted-group"]; exists {
 		t.Fatalf("unpersisted-group leaked into live Policy.Roles")
+	}
+}
+
+func TestPromoteRollsBackFullIdentityOnCommitFailure(t *testing.T) {
+	now := time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC)
+	dataPath := filepath.Join(t.TempDir(), "attest.json")
+	srv, h := newTriageTestServer(t, dataPath, nil, func() time.Time { return now })
+
+	rec := doJSONReq(t, h, http.MethodPost, "/v1/producers/face/unrecognized", "face-tok", map[string]any{"zone": "kitchen"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create unrecognized: %d", rec.Code)
+	}
+	var unk struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &unk)
+	before, _ := srv.registry.Get(unk.ID)
+
+	// Force commit failure by pointing s.data at a non-existent directory.
+	goodData := srv.data
+	srv.data = filepath.Join(t.TempDir(), "missing", "attest.json")
+	rec = doJSONReq(t, h, http.MethodPost, "/v1/identities/"+unk.ID+"/promote", "admin-tok", map[string]any{
+		"displayName":  "Maria",
+		"relationship": "Housekeeper",
+		"groups":       []string{"unknown"},
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on commit failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+	afterFail, _ := srv.registry.Get(unk.ID)
+	if !afterFail.IsUnrecognized() || afterFail.DisplayName != before.DisplayName || afterFail.Relationship != "" {
+		t.Fatalf("identity not fully rolled back on failed commit: before=%+v after=%+v", before, afterFail)
+	}
+	if roles := srv.rbac.Roles(unk.ID); !slices.Equal(roles, []string{"unknown"}) {
+		t.Fatalf("roles not restored on failed commit: %v", roles)
+	}
+
+	// Restore valid data path and verify retry succeeds cleanly.
+	srv.data = goodData
+	rec = doJSONReq(t, h, http.MethodPost, "/v1/identities/"+unk.ID+"/promote", "admin-tok", map[string]any{
+		"displayName":  "Maria",
+		"relationship": "Housekeeper",
+		"groups":       []string{"housekeeper"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retry promote failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	final, _ := srv.registry.Get(unk.ID)
+	if final.IsUnrecognized() || final.DisplayName != "Maria" || final.Relationship != "Housekeeper" {
+		t.Fatalf("unexpected identity after retry: %+v", final)
 	}
 }
 

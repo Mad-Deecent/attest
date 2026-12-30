@@ -137,8 +137,73 @@ class Store:
     def __init__(self, data_dir: str | Path):
         self.dir = Path(data_dir).expanduser()
         self.path = self.dir / "faceprints.json"
+        self.pending_path = self.dir / "pending_blob_deletes.json"
         self.lock_path = self.dir / ".faceprints.lock"
         self._lock = threading.Lock()
+
+    def _read_pending(self) -> list[dict[str, str]]:
+        try:
+            raw = json.loads(self.pending_path.read_text())
+            return raw if isinstance(raw, list) else []
+        except FileNotFoundError:
+            return []
+
+    def _write_pending(self, items: list[dict[str, str]]) -> None:
+        if not items:
+            try:
+                self.pending_path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        self._ensure_dir()
+        fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".pending-", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(items, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.pending_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _cleanup_blobs(self, blob_store: BlobStore, keys: list[str], prefix: str = "") -> None:
+        pending = self._read_pending()
+        new_items = list(pending)
+        for k in keys:
+            if k:
+                new_items.append({"kind": "key", "value": k})
+        if prefix:
+            new_items.append({"kind": "prefix", "value": prefix})
+        # Deduplicate preserving order.
+        seen: set[tuple[str, str]] = set()
+        deduped: list[dict[str, str]] = []
+        for item in new_items:
+            pair = (str(item.get("kind", "")), str(item.get("value", "")))
+            if not pair[1] or pair in seen:
+                continue
+            seen.add(pair)
+            deduped.append({"kind": pair[0], "value": pair[1]})
+
+        remaining: list[dict[str, str]] = []
+        first_err: OSError | None = None
+        for item in deduped:
+            try:
+                if item["kind"] == "prefix":
+                    blob_store.delete_prefix(item["value"])
+                else:
+                    blob_store.delete(item["value"])
+            except OSError as e:
+                if first_err is None:
+                    first_err = e
+                remaining.append(item)
+        self._write_pending(remaining)
+        if first_err is not None:
+            raise first_err
 
     def _ensure_dir(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -418,16 +483,8 @@ class Store:
             total = len(kept)
 
         if blob_store is not None:
-            for k in to_delete:
-                if k:
-                    try:
-                        blob_store.delete(k)
-                    except OSError:
-                        pass
-            try:
-                blob_store.delete_prefix(source_id)
-            except (OSError, ValueError):
-                pass
+            with self._lock, self._file_lock():
+                self._cleanup_blobs(blob_store, to_delete, prefix=source_id)
         return (primary.ref_id if primary else None), total
 
     def get(self, identity: str) -> Faceprint | None:
@@ -450,26 +507,26 @@ class Store:
         return _primary_ref_obj(fp.refs)
 
     def delete(self, identity: str, *, blob_store: BlobStore | None = None) -> bool:
-        keys: list[str] = []
         with self._lock, self._file_lock():
             data = self._read()
             raw = data.get(identity)
-            if raw is None:
+            has_pending = any(
+                item.get("value") == identity or str(item.get("value", "")).startswith(f"{identity}/")
+                for item in self._read_pending()
+            )
+            if raw is None and not has_pending:
+                if blob_store is not None and self._read_pending():
+                    self._cleanup_blobs(blob_store, [])
                 return False
-            keys = [str(r.get("blobKey", "")) for r in raw.get("refs", []) if r.get("blobKey")]
-            del data[identity]
-            self._write(data)
-        if blob_store is not None:
-            for k in keys:
-                try:
-                    blob_store.delete(k)
-                except OSError:
-                    pass
-            try:
-                blob_store.delete_prefix(identity)
-            except (OSError, ValueError):
-                pass
-        return True
+            keys = [str(r.get("blobKey", "")) for r in (raw or {}).get("refs", []) if r.get("blobKey")]
+            # Delete blobs and prefix BEFORE committing metadata removal so any
+            # filesystem failure leaves faceprints.json intact for a clean retry.
+            if blob_store is not None:
+                self._cleanup_blobs(blob_store, keys, prefix=identity)
+            if raw is not None:
+                del data[identity]
+                self._write(data)
+            return True
 
     def all(self) -> list[Faceprint]:
         with self._lock, self._file_lock():

@@ -358,6 +358,17 @@ func (r *Registry) Get(id string) (Identity, bool) {
 	return ident, ok
 }
 
+// RestoreIdentity replaces an identity record verbatim (used to roll back an
+// in-memory mutation when persistence fails).
+func (r *Registry) RestoreIdentity(ident Identity) {
+	if ident.ID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ids[ident.ID] = ident
+}
+
 // Restore replaces the registry's contents, e.g. from a saved snapshot.
 func (r *Registry) Restore(ids []Identity) {
 	r.mu.Lock()

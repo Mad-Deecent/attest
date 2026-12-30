@@ -250,11 +250,12 @@ func (s *Server) promoteUnrecognized(w http.ResponseWriter, r *http.Request, _ P
 		return
 	}
 	if err := s.rbac.SetRoles(id, groups); err != nil {
-		_, _ = s.registry.Put(id, cur.DisplayName, cur.UpdatedAt)
+		s.registry.RestoreIdentity(cur)
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !s.commit(w) {
+		s.registry.RestoreIdentity(cur)
 		_ = s.rbac.SetRoles(id, prevRoles)
 		return
 	}
